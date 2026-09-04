@@ -71,6 +71,7 @@ new locking.
 from __future__ import annotations
 
 import contextlib
+import datetime as _dt
 import hashlib
 import json
 import os
@@ -515,6 +516,56 @@ _CTX_MAX_BODY_BYTES     = 8 * 1024   # 8 KB per task.body (opening post)
 _CTX_MAX_COMMENT_BYTES  = 2 * 1024   # 2 KB per comment
 
 
+def _coerce_epoch(value: Any, default: Optional[int] = None) -> Optional[int]:
+    """Read a timestamp column that is *documented* as epoch seconds but may
+    not hold one.
+
+    Every ``*_at`` column in the kanban schema is declared ``INTEGER``, but
+    SQLite does not enforce declared types: a writer that binds a string
+    stores a string. One did — a close-out wrote
+    ``'2026-09-03T12:21:46.645939+00:00'`` into ``task_runs.ended_at``,
+    ``tasks.completed_at`` and ``task_events.created_at`` for a single task
+    — and ``Run.from_row``'s bare ``int()`` then raised ``ValueError`` on
+    *every* subsequent read of that task, taking ``kanban_show`` down with
+    it and burning a worker turn each time it retried.
+
+    A reader that dies on one malformed row denies service for the whole
+    task, so accept what the column can actually contain: epoch ints and
+    floats, numeric strings, ISO-8601 strings (``Z`` or explicit offset,
+    naive treated as UTC), and None. Anything unparseable degrades to
+    ``default`` — a bad timestamp may spoil an age display, it must never
+    break a read.
+    """
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    text = str(value).strip()
+    if not text:
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return int(float(text))
+    except ValueError:
+        pass
+    iso = text[:-1] + "+00:00" if text[-1:] in ("Z", "z") else text
+    try:
+        dt = _dt.datetime.fromisoformat(iso)
+    except ValueError:
+        return default
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    try:
+        return int(dt.timestamp())
+    except (OverflowError, OSError, ValueError):
+        return default
+
+
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
     """Render the age of an epoch-seconds timestamp as a coarse, human-
     readable string like ``just now``, ``18h ago``, ``3d ago``.
@@ -528,11 +579,8 @@ def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
     string for missing/invalid timestamps so callers can append
     unconditionally.
     """
+    ts = _coerce_epoch(ts)
     if ts is None:
-        return ""
-    try:
-        ts = int(ts)
-    except (TypeError, ValueError):
         return ""
     if now is None:
         now = int(time.time())
@@ -1198,15 +1246,15 @@ class Task:
             status=row["status"],
             priority=row["priority"],
             created_by=row["created_by"],
-            created_at=row["created_at"],
-            started_at=row["started_at"],
-            completed_at=row["completed_at"],
+            created_at=_coerce_epoch(row["created_at"], 0),
+            started_at=_coerce_epoch(row["started_at"]),
+            completed_at=_coerce_epoch(row["completed_at"]),
             workspace_kind=row["workspace_kind"],
             workspace_path=row["workspace_path"],
             branch_name=row["branch_name"] if "branch_name" in keys else None,
             project_id=row["project_id"] if "project_id" in keys else None,
             claim_lock=row["claim_lock"],
-            claim_expires=row["claim_expires"],
+            claim_expires=_coerce_epoch(row["claim_expires"]),
             tenant=row["tenant"] if "tenant" in keys else None,
             result=row["result"] if "result" in keys else None,
             idempotency_key=row["idempotency_key"] if "idempotency_key" in keys else None,
@@ -1229,7 +1277,8 @@ class Task:
                 row["max_runtime_seconds"] if "max_runtime_seconds" in keys else None
             ),
             last_heartbeat_at=(
-                row["last_heartbeat_at"] if "last_heartbeat_at" in keys else None
+                _coerce_epoch(row["last_heartbeat_at"])
+                if "last_heartbeat_at" in keys else None
             ),
             current_run_id=(
                 row["current_run_id"] if "current_run_id" in keys else None
@@ -1319,15 +1368,17 @@ class Run:
             step_key=row["step_key"],
             status=row["status"],
             claim_lock=row["claim_lock"],
-            claim_expires=row["claim_expires"],
+            claim_expires=_coerce_epoch(row["claim_expires"]),
             worker_pid=row["worker_pid"],
             worker_scope=(
                 row["worker_scope"] if "worker_scope" in row.keys() else None
             ),
             max_runtime_seconds=row["max_runtime_seconds"],
-            last_heartbeat_at=row["last_heartbeat_at"],
-            started_at=int(row["started_at"]),
-            ended_at=(int(row["ended_at"]) if row["ended_at"] is not None else None),
+            last_heartbeat_at=_coerce_epoch(row["last_heartbeat_at"]),
+            # NOT bare int(): these columns are epoch-by-convention, not by
+            # enforcement. See _coerce_epoch.
+            started_at=_coerce_epoch(row["started_at"], 0),
+            ended_at=_coerce_epoch(row["ended_at"]),
             outcome=row["outcome"],
             summary=row["summary"],
             metadata=meta,

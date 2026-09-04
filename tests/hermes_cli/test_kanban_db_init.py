@@ -266,3 +266,71 @@ def test_healthy_fast_path_stays_lock_free(tmp_path, monkeypatch):
     with kb.connect_closing(db_path):
         pass
     assert len(locks) == 1
+
+
+def test_iso_timestamp_in_epoch_column_does_not_break_reads(tmp_path, monkeypatch):
+    """A row whose epoch column holds an ISO-8601 string must still read.
+
+    Field bug: an out-of-tree close-out wrote
+    ``'2026-09-03T12:21:46.645939+00:00'`` into ``task_runs.ended_at``,
+    ``tasks.completed_at`` and ``task_events.created_at`` for one task.
+    ``Run.from_row`` did a bare ``int()`` on ``ended_at``, so every later
+    read of that task raised ``ValueError: invalid literal for int() with
+    base 10`` — ``kanban_show`` returned an error instead of the task and
+    the worker burned a turn on each retry (98 occurrences over two days).
+    SQLite does not enforce declared column types, so the reader has to
+    tolerate the mixed types that are genuinely in the column.
+    """
+    db_path = _setup_home(tmp_path, monkeypatch)
+    iso = "2026-09-03T12:21:46.645939+00:00"
+    epoch = 1788438106  # the same instant, epoch seconds
+
+    with kb.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, created_at, started_at) "
+            "VALUES ('t_iso', 'ISO', 'done', 1788437407, 1788437407)"
+        )
+        conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, started_at) "
+            "VALUES ('t_iso', 'fr-builder', 'done', 1788437407)"
+        )
+        # Bind the strings the way the offending writer did.
+        conn.execute("UPDATE tasks SET completed_at = ? WHERE id = 't_iso'", (iso,))
+        conn.execute("UPDATE task_runs SET ended_at = ? WHERE task_id = 't_iso'", (iso,))
+        conn.execute(
+            "INSERT INTO task_events (task_id, kind, payload, created_at) "
+            "VALUES ('t_iso', 'completed', NULL, ?)",
+            (iso,),
+        )
+        conn.commit()
+
+        # The read that used to raise.
+        runs = kb.list_runs(conn, "t_iso")
+        assert len(runs) == 1
+        assert runs[0].started_at == 1788437407
+        assert runs[0].ended_at == epoch
+
+        task = kb.get_task(conn, "t_iso")
+        assert task is not None
+        assert task.completed_at == epoch
+
+        # Events read through untouched; the age renderer must not choke.
+        events = kb.list_events(conn, "t_iso")
+        assert len(events) == 1
+        assert kb._relative_age(events[0].created_at, now=epoch + 3600) == "1h ago"
+
+
+def test_coerce_epoch_accepts_int_iso_and_none():
+    """Pin the accepted input space of the shared coercion helper."""
+    assert kb._coerce_epoch(1788438106) == 1788438106
+    assert kb._coerce_epoch("1788438106") == 1788438106
+    assert kb._coerce_epoch(1788438106.9) == 1788438106
+    assert kb._coerce_epoch("2026-09-03T12:21:46.645939+00:00") == 1788438106
+    assert kb._coerce_epoch("2026-09-03T12:21:46.645939Z") == 1788438106
+    # Naive strings are read as UTC, matching how the writers stamp them.
+    assert kb._coerce_epoch("2026-09-03T12:21:46") == 1788438106
+    assert kb._coerce_epoch(None) is None
+    assert kb._coerce_epoch(None, 0) == 0
+    assert kb._coerce_epoch("") is None
+    assert kb._coerce_epoch("not-a-time") is None
+    assert kb._coerce_epoch("not-a-time", 0) == 0
