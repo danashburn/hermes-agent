@@ -23,9 +23,20 @@ LIVE_GATEWAY_SILENT_MARKERS = frozenset({
     "NO REPLY",
 })
 
+# Non-English equivalents multilingual models (esp. z.ai GLM) emit instead of
+# the English silence token. Same whole-response semantics. Without these, a
+# translated token is delivered as a junk message (real incident Jul 2026).
+_SILENCE_TOKEN_LOCALE_EQUIVALENTS = frozenset({
+    "静默", "[静默]",
+    "沉默", "[沉默]",
+    "ТИХО", "[ТИХО]",   # Russian "silent" (uppercase: matcher .upper()s candidate)
+    "黙示", "[黙示]",
+})
+
 
 def _canonical_silence_candidate(text: str) -> str:
-    return " ".join(text.strip().upper().split())
+    # NFKC first so fullwidth ［ＳＩＬＥＮＴ］ and homoglyphs fold to ASCII forms.
+    return " ".join(unicodedata.normalize("NFKC", text).strip().upper().split())
 
 
 def _strip_edge_silence_punctuation(text: str) -> str:
@@ -67,7 +78,8 @@ def is_intentional_silence_response(response: Any) -> bool:
         return False
     if len(stripped) > 64:
         return False
-    return any(candidate in LIVE_GATEWAY_SILENT_MARKERS for candidate in _canonical_silence_candidates(stripped))
+    markers = LIVE_GATEWAY_SILENT_MARKERS | _SILENCE_TOKEN_LOCALE_EQUIVALENTS
+    return any(candidate in markers for candidate in _canonical_silence_candidates(stripped))
 
 
 def is_autonomous_silence_response(response: Any) -> bool:
@@ -93,7 +105,11 @@ def is_autonomous_silence_response(response: Any) -> bool:
         return False
 
     def _is_token(line: str) -> bool:
-        return _canonical_silence_candidate(line) in LIVE_GATEWAY_SILENT_MARKERS
+        # Locale equivalents included: multilingual models (esp. GLM) translate
+        # the token; autonomous lanes must suppress those too (Jul 2026 incident).
+        return _canonical_silence_candidate(line) in (
+            LIVE_GATEWAY_SILENT_MARKERS | _SILENCE_TOKEN_LOCALE_EQUIVALENTS
+        )
 
     # Whole response is exactly a token.
     if _is_token(stripped):
@@ -141,7 +157,8 @@ def is_partial_silence_marker(text: Any) -> bool:
     stripped = text.strip()
     if not stripped or len(stripped) > 64:
         return False
+    markers = LIVE_GATEWAY_SILENT_MARKERS | _SILENCE_TOKEN_LOCALE_EQUIVALENTS
     for candidate in _canonical_silence_candidates(stripped):
-        if candidate and any(marker.startswith(candidate) for marker in LIVE_GATEWAY_SILENT_MARKERS):
+        if candidate and any(marker.startswith(candidate) for marker in markers):
             return True
     return False
