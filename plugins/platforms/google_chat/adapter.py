@@ -1125,6 +1125,9 @@ class GoogleChatAdapter(BasePlatformAdapter):
         turn_id = (metadata or {}).get("_google_chat_turn_id")
         if isinstance(turn_id, str) and turn_id:
             return turn_id
+        turn_id = (metadata or {}).get("_hermes_turn_id")
+        if isinstance(turn_id, str) and turn_id:
+            return turn_id
         return reply_to if isinstance(reply_to, str) and reply_to else None
 
     def status_metadata_for_turn(self, chat_id: str, anchor: str, metadata: Optional[dict]) -> dict[str, Any]:

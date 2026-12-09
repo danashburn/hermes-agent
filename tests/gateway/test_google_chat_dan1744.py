@@ -136,6 +136,45 @@ async def test_same_thread_watch_overlap_replay_keeps_each_turns_card(adapter):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("completion_order", [("A", "B"), ("B", "A")])
+async def test_anchorless_watch_overlap_replay_keeps_each_turns_card(adapter, completion_order):
+    """The 18:29Z watch event has no reply anchor; each started turn still owns its card."""
+    created = []
+
+    async def create_card(_chat_id, _body):
+        message_id = f"spaces/S/messages/CARD{len(created) + 1}"
+        created.append(message_id)
+        return SimpleNamespace(success=True, message_id=message_id)
+
+    adapter._create_message = AsyncMock(side_effect=create_card)
+    from gateway.platforms.base import _thread_metadata_for_event
+    from gateway.platforms.helpers import ensure_event_turn_identity
+
+    event_a = MessageEvent(text="watch turn A", source=_source(), metadata={"thread_id": _THREAD_ONE})
+    event_b = MessageEvent(text="watch turn B", source=_source(), metadata={"thread_id": _THREAD_ONE})
+    ensure_event_turn_identity(event_a)
+    ensure_event_turn_identity(event_b)
+    assert event_a.metadata["_hermes_turn_id"] != event_b.metadata["_hermes_turn_id"]
+    metadata_a = _thread_metadata_for_event(event_a)
+    metadata_b = _thread_metadata_for_event(event_b)
+    await adapter.send_typing(_SPACE, metadata=metadata_a)
+    await adapter.send_typing(_SPACE, metadata=metadata_b)
+
+    for turn in completion_order:
+        metadata = metadata_a if turn == "A" else metadata_b
+        event = event_a if turn == "A" else event_b
+        event.text = f"answer {turn}"
+        await adapter.send(_SPACE, f"answer {turn}", metadata=metadata)
+        await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+
+    assert len(created) == 2
+    expected = [(created[0 if turn == "A" else 1], {"text": f"answer {turn}"})
+                for turn in completion_order]
+    assert [call.args for call in adapter._patch_message.await_args_list] == expected
+    assert not adapter._typing_messages
+
+
+@pytest.mark.asyncio
 async def test_same_thread_turn_b_can_finish_before_turn_a(adapter):
     created = []
 

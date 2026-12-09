@@ -52,8 +52,9 @@ def _observed(authority):
 class _Bracket:
     def __init__(self, adapter, event, hooks):
         from gateway.platforms.base import _reply_anchor_for_event, _thread_metadata_for_event
-        from gateway.platforms.helpers import typing_metadata_for_turn
+        from gateway.platforms.helpers import ensure_event_turn_identity, typing_metadata_for_turn
         self.adapter, self.event, self.hooks = adapter, event, hooks
+        ensure_event_turn_identity(event)
         # The status anchor is this turn's: a message that reaches the chat later must not move it.
         self.metadata = typing_metadata_for_turn(
             adapter, event.source.chat_id, _reply_anchor_for_event(event), _thread_metadata_for_event(event))

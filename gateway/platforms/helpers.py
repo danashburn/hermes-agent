@@ -27,6 +27,20 @@ from utils import atomic_json_write, publish_new_file
 logger = logging.getLogger(__name__)
 
 
+def ensure_event_turn_identity(event: MessageEvent) -> str:
+    """Assign a stable identity when a gateway event starts processing, including synthetic events
+    with no platform reply anchor. Repeated lifecycle hooks reuse the same identity."""
+    metadata = getattr(event, "metadata", None)
+    if not isinstance(metadata, dict):
+        metadata = {}
+        event.metadata = metadata
+    turn_id = metadata.get("_hermes_turn_id")
+    if not isinstance(turn_id, str) or not turn_id:
+        turn_id = secrets.token_hex(16)
+        metadata["_hermes_turn_id"] = turn_id
+    return turn_id
+
+
 class MessageDeduplicator:
     """TTL-based message deduplication cache (``if dedup.is_duplicate(msg_id): return``)."""
 

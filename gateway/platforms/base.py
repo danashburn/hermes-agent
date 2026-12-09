@@ -140,7 +140,12 @@ def _thread_metadata_for_source(source, reply_to_message_id: str | None = None) 
 
 def _thread_metadata_for_event(event) -> dict | None:
     """``_thread_metadata_for_source`` for an event, anchored on its reply id."""
-    return _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
+    metadata = _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
+    turn_id = (getattr(event, "metadata", None) or {}).get("_hermes_turn_id")
+    if turn_id:
+        metadata = dict(metadata or {})
+        metadata["_hermes_turn_id"] = turn_id
+    return metadata
 
 
 def _mark_notify_metadata(metadata: dict | None) -> dict:
@@ -4318,6 +4323,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     async def _process_message_in_task(self, event: MessageEvent, session_key: str) -> None:
         """Body of ``_process_message_background``."""
+        from gateway.platforms.helpers import ensure_event_turn_identity
+        ensure_event_turn_identity(event)
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
 
         def _record_delivery(result):
