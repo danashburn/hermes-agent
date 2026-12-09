@@ -962,6 +962,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 metadata=metadata,
             )
             synth_event.set_turn_origin(_process_event_turn_origin(evt))
+            _drop_late_watch = getattr(adapter, "drop_late_watch_notification", None)
+            if callable(_drop_late_watch) and _drop_late_watch(synth_event):
+                return True
             logger.info(
                 "Watch pattern notification — injecting for %s chat=%s thread=%s",
                 platform_name, source.chat_id, source.thread_id,
