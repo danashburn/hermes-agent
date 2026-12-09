@@ -3671,6 +3671,9 @@ class GatewayRunner(
                     metadata.setdefault("user_id", str(user_id))
         from gateway.session_context import source_route_metadata
         metadata = source_route_metadata(source, metadata)
+        typing_turn_id = getattr(source, "_typing_turn_id", None)
+        if typing_turn_id:
+            metadata = dict(metadata or {}, _typing_turn_id=str(typing_turn_id))
         # Routed profile for shared state.db namespaces: under profile_routes the transport adapter's
         # stamp is not the profile that wrote the binding (Telegram prune path needs it).
         # See #76423.

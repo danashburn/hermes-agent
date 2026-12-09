@@ -14,6 +14,7 @@ import dataclasses
 import json
 import logging
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, cast
 
@@ -961,6 +962,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 text=synth_text, message_type=MessageType.TEXT, source=source, internal=True,
                 metadata=metadata,
             )
+            # The event's reply anchor was intentionally cleared above; card ownership still needs
+            # a stable per-turn identity from the moment this notification is admitted.
+            turn_id = str(metadata.get("_typing_turn_id") or uuid.uuid4().hex)
+            metadata["_typing_turn_id"] = turn_id
+            source._typing_turn_id = turn_id
             synth_event.set_turn_origin(_process_event_turn_origin(evt))
             _drop_late_watch = getattr(adapter, "drop_late_watch_notification", None)
             if callable(_drop_late_watch) and _drop_late_watch(synth_event):

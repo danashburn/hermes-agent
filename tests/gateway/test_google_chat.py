@@ -1111,6 +1111,52 @@ class TestDan1744Regressions:
         assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T1", "M3")] == created[2][0]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("completion_order", ["watch_first", "person_first"])
+    async def test_anchorless_watch_turn_owns_its_typing_card(self, adapter, completion_order):
+        """A watch turn without a reply anchor cannot borrow the previous turn's card."""
+        from types import SimpleNamespace
+        from gateway.platforms.helpers import typing_metadata_for_turn
+
+        created = []
+
+        async def create(_chat_id, body):
+            name = f"spaces/S/messages/CARD{len(created) + 1}"
+            created.append((name, body))
+            return MagicMock(success=True, message_id=name)
+
+        adapter._create_message = create
+        thread = "spaces/S/threads/T"
+        await adapter.send_typing("spaces/S", metadata={
+            "thread_id": thread, "_typing_turn_id": "M1"})
+        watch_metadata = typing_metadata_for_turn(adapter, "spaces/S", None, {"thread_id": thread})
+        await adapter.send_typing("spaces/S", metadata=watch_metadata)
+
+        watch = SimpleNamespace(
+            source=SimpleNamespace(chat_id="spaces/S", thread_id=thread),
+            message_id=None, reply_anchor_override=None, text="watch notification",
+            metadata=watch_metadata,
+        )
+        adapter._patch_message = AsyncMock(return_value=MagicMock(success=True, message_id="patched"))
+        person = SimpleNamespace(
+            source=SimpleNamespace(chat_id="spaces/S", thread_id=thread),
+            message_id="M1", reply_anchor_override=None, text="person question",
+        )
+        turns = {"watch": watch, "person": person}
+        await adapter.on_processing_complete(turns[completion_order.split("_")[0]], ProcessingOutcome.SUCCESS)
+
+        assert len(created) == 2, "the anchorless turn should create its own thinking card"
+        first_card = created[1] if completion_order == "watch_first" else created[0]
+        second_card = created[0] if completion_order == "watch_first" else created[1]
+        adapter._patch_message.assert_awaited_once_with(first_card[0], {"text": "·"})
+        remaining_turn = turns["person" if completion_order == "watch_first" else "watch"]
+        remaining_id = "M1" if completion_order == "watch_first" else watch_metadata["_typing_turn_id"]
+        assert adapter._typing_messages[("spaces/S", thread, remaining_id)] == second_card[0]
+
+        await adapter.on_processing_complete(remaining_turn, ProcessingOutcome.SUCCESS)
+        assert adapter._patch_message.await_count == 2
+        assert adapter._patch_message.await_args_list[1].args == (second_card[0], {"text": "·"})
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("sender", ["image", "attachment", "card"])
     async def test_successful_media_and_card_answers_mark_thread_answered(self, adapter, tmp_path, sender):
         adapter._create_message = AsyncMock(return_value=MagicMock(success=True, message_id="sent"))

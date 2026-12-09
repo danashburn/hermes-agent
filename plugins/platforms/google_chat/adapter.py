@@ -21,6 +21,7 @@ import random
 import re
 import threading
 import time
+import uuid
 from pathlib import Path as _Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -419,6 +420,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
     are documented in gateway/config.py (GOOGLE_CHAT_PROJECT_ID, GOOGLE_CHAT_SUBSCRIPTION_NAME,
     GOOGLE_CHAT_SERVICE_ACCOUNT_JSON + optional allowlist/home-channel/flow-control keys)."""
 
+    status_metadata_uses_turn_identity = True
+
     MAX_MESSAGE_LENGTH = _MAX_TEXT_LENGTH
     # Pub/Sub supervisor configuration.
     _MAX_RECONNECT_ATTEMPTS = 10
@@ -463,7 +466,6 @@ class GoogleChatAdapter(BasePlatformAdapter):
         self._typing_card_inflight: dict[tuple[str, Optional[str], Optional[str]], asyncio.Event] = {}
         # Typing cards that lost a race with send(); patched away at end of turn.
         self._orphan_typing_messages: dict[tuple[str, Optional[str], Optional[str]], list[str]] = {}
-        self._typing_turn_by_thread: dict[tuple[str, Optional[str]], str] = {}
         # Successful person-facing answers suppress a late process-registry wake for that thread.
         self._answered_threads: dict[tuple[str, Optional[str]], None] = {}
         # Snapshot profile-scoped settings now: Pub/Sub callbacks run on threads
@@ -1112,8 +1114,6 @@ class GoogleChatAdapter(BasePlatformAdapter):
     def _typing_slot(
         self, chat_id: str, thread_id: Optional[str], turn_id: Optional[str] = None,
     ) -> tuple[str, Optional[str], Optional[str]]:
-        pair = (chat_id, thread_id or None)
-        turn_id = turn_id or self._typing_turn_by_thread.get(pair)
         return self._typing_key(chat_id, thread_id, turn_id)
 
     def status_metadata_for_turn(
@@ -1121,7 +1121,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
     ) -> dict[str, Any]:
         """Keep overlapping turns in one thread attached to their own typing card."""
         turn_metadata = dict(metadata or {})
-        turn_metadata["_typing_turn_id"] = str(anchor)
+        turn_metadata["_typing_turn_id"] = str(turn_metadata.get("_typing_turn_id") or anchor)
         return turn_metadata
 
     def _note_answered_thread(self, key: tuple[str, Optional[str]]) -> None:
@@ -1414,8 +1414,10 @@ class GoogleChatAdapter(BasePlatformAdapter):
         and the create runs in a shielded task that records the msg_id regardless."""
         thread_id = self._resolve_thread_id(reply_to=None, metadata=metadata, chat_id=chat_id)
         turn_id = (metadata or {}).get("_typing_turn_id")
-        if turn_id:
-            self._typing_turn_by_thread[(chat_id, thread_id or None)] = str(turn_id)
+        if not turn_id:
+            turn_id = uuid.uuid4().hex
+            if isinstance(metadata, dict):
+                metadata["_typing_turn_id"] = turn_id
         typing_key = self._typing_slot(chat_id, thread_id, turn_id)
         # Already have this turn's card (real msg_id, sentinel, or in-flight) — bail.
         if typing_key in self._typing_messages:
@@ -1455,7 +1457,6 @@ class GoogleChatAdapter(BasePlatformAdapter):
         typing_key = self._typing_slot(chat_id, thread_id, (metadata or {}).get("_typing_turn_id"))
         if self._typing_messages.get(typing_key) == _TYPING_CONSUMED_SENTINEL:
             self._typing_messages.pop(typing_key, None)
-            self._typing_turn_by_thread.pop((chat_id, thread_id or None), None)
 
     async def _patch_quietly(self, message_name: str, text: str, log_msg: str, *log_args: Any) -> None:
         try:
@@ -1471,7 +1472,9 @@ class GoogleChatAdapter(BasePlatformAdapter):
             return
         chat_id = event.source.chat_id
         thread_id = getattr(event.source, "thread_id", None)
-        turn_id = getattr(event, "reply_anchor_override", None) or getattr(event, "message_id", None)
+        turn_id = (getattr(getattr(event, "source", None), "_typing_turn_id", None)
+                   or (getattr(event, "metadata", None) or {}).get("_typing_turn_id")
+                   or getattr(event, "reply_anchor_override", None) or getattr(event, "message_id", None))
         typing_key = self._typing_key(chat_id, thread_id, turn_id)
         try:
             current = self._typing_messages.pop(typing_key, None)
@@ -1491,8 +1494,6 @@ class GoogleChatAdapter(BasePlatformAdapter):
                 await self._patch_quietly(current, label, "[GoogleChat] on_processing_complete patch fallback failed")
             for orphan_id in self._orphan_typing_messages.pop(typing_key, []):
                 await self._patch_quietly(orphan_id, "·", "[GoogleChat] orphan typing-card patch failed: %s", orphan_id)
-            if self._typing_turn_by_thread.get((chat_id, thread_id or None)) == str(turn_id or ""):
-                self._typing_turn_by_thread.pop((chat_id, thread_id or None), None)
         except Exception:
             logger.debug("[GoogleChat] cleanup in on_processing_complete failed", exc_info=True)
 

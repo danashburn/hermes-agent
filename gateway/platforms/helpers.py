@@ -274,9 +274,22 @@ def typing_metadata_for_turn(adapter: Any, chat_id: Any, anchor: Any, metadata: 
     it from here, not from per-chat state that a later inbound in the chat overwrites. Looked up on
     the class, so a test double's auto-attributes never stand in for the hook."""
     hook = getattr(type(adapter), "status_metadata_for_turn", None)
-    if anchor is None or not callable(hook):
+    if not callable(hook):
         return metadata
-    return hook(adapter, str(chat_id), str(anchor), metadata)
+    uses_turn_identity = getattr(type(adapter), "status_metadata_uses_turn_identity", False)
+    turn_id = (metadata or {}).get("_typing_turn_id")
+    if anchor is None and not uses_turn_identity:
+        return metadata
+    if anchor is None and not turn_id:
+        # A reply anchor is a routing detail, not a turn identity. This local fallback covers
+        # adapter callers outside the gateway; gateway turns stamp the identity at admission.
+        turn_id = secrets.token_urlsafe(18)
+        if isinstance(metadata, dict):
+            metadata["_typing_turn_id"] = turn_id
+    if anchor is None and not turn_id:
+        return metadata
+    hook_anchor = turn_id if uses_turn_identity else anchor
+    return hook(adapter, str(chat_id), str(hook_anchor), metadata)
 
 
 def typing_refresh_wanted(adapter: Any, event: MessageEvent) -> bool:
