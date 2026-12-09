@@ -1122,10 +1122,10 @@ class GoogleChatAdapter(BasePlatformAdapter):
 
     @staticmethod
     def _typing_turn_id(metadata: Optional[dict[str, Any]], reply_to: Optional[str] = None) -> Optional[str]:
-        turn_id = (metadata or {}).get("_google_chat_turn_id")
+        turn_id = (metadata or {}).get("_hermes_turn_id")
         if isinstance(turn_id, str) and turn_id:
             return turn_id
-        turn_id = (metadata or {}).get("_hermes_turn_id")
+        turn_id = (metadata or {}).get("_google_chat_turn_id")
         if isinstance(turn_id, str) and turn_id:
             return turn_id
         return reply_to if isinstance(reply_to, str) and reply_to else None
@@ -1463,7 +1463,9 @@ class GoogleChatAdapter(BasePlatformAdapter):
         stranded cards are reaped by ``on_processing_complete``."""
         thread_id = self._resolve_thread_id(reply_to=None, metadata=metadata, chat_id=chat_id)
         typing_key = self._typing_card_key(chat_id, thread_id, self._typing_turn_id(metadata))
-        if self._typing_messages.get(typing_key) == _TYPING_CONSUMED_SENTINEL:
+        # A gateway turn's refresh may still run until its lifecycle exits. Keep its
+        # consumed marker until completion so a late refresh cannot recreate a card.
+        if not (metadata or {}).get("_hermes_turn_id") and self._typing_messages.get(typing_key) == _TYPING_CONSUMED_SENTINEL:
             self._typing_messages.pop(typing_key, None)
 
     async def _patch_quietly(self, message_name: str, text: str, log_msg: str, *log_args: Any) -> None:

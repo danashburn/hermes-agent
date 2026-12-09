@@ -536,7 +536,7 @@ async def deliver_response(adapter, event, session_key, response):
     results = []
     async with prefetched_delivery_scopes(adapter, event):  # its scope binds read no file on the loop
         extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
-        metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
+        metadata = _mark_notify_metadata(_thread_metadata_for_event(event, for_delivery=True))
         if extracted.text_content:
             await adapter._send_final_text(event, session_key, extracted.text_content,
                                            metadata, ttl > 0, ttl, results.append)

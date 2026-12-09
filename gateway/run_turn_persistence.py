@@ -761,7 +761,7 @@ class GatewayTurnPersistenceMixin:
             _kind = type(_typing_adapter)
             if _typing_adapter and callable(getattr(_kind, "_stop_typing_with_metadata", None)):
                 await _typing_adapter._stop_typing_with_metadata(source.chat_id, typing_metadata_for_turn(_typing_adapter,
-                    source.chat_id, self._reply_anchor_for_event(event), self._event_thread_metadata(event, source)))
+                    source.chat_id, self._reply_anchor_for_event(event), self._event_thread_metadata(event, source, for_delivery=False)))
             elif _typing_adapter and callable(getattr(_kind, "stop_typing", None)):
                 await _typing_adapter.stop_typing(source.chat_id)
 
@@ -778,7 +778,7 @@ class GatewayTurnPersistenceMixin:
         paused = getattr(adapter, "_typing_paused", None)
         if getattr(event, "_turn_marker_handoff", False) is True and isinstance(paused, set):
             metadata = typing_metadata_for_turn(adapter, source.chat_id, self._reply_anchor_for_event(event),
-                                                self._event_thread_metadata(event, event.source))
+                                                self._event_thread_metadata(event, event.source, for_delivery=False))
             paused.add(typing_pause_key(source.chat_id, metadata))
 
     async def _hmwa_deliver_turn_response(

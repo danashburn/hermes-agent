@@ -228,7 +228,7 @@ class GatewaySlashCommandsMixin(
 
     def _reply_metadata(self, event: MessageEvent):
         """Thread/reply metadata for an outbound send anchored on *event*."""
-        return self._thread_metadata_for_source(event.source, self._reply_anchor_for_event(event))
+        return self._event_thread_metadata(event, event.source)
 
     def _adapter_and_key_for(self, event: MessageEvent):
         """``(adapter, session_key)`` for the event's source, either None when no source. The source's

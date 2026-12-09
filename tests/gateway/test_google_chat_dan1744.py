@@ -338,3 +338,177 @@ async def test_late_watch_notification_bypasses_durable_turn_admission(adapter, 
 
     assert delivered is True
     admit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completion_order", [("person", "watch"), ("watch", "person")])
+async def test_real_runner_anchorless_overlap(adapter, monkeypatch, completion_order):
+    """Base refresh plus the proxy runner's typing start must share one owner."""
+    import asyncio
+    import aiohttp
+    from tests.gateway.test_queued_followup_processing_hooks import _make_runner
+
+    runner = _make_runner(adapter)
+    monkeypatch.setattr(runner, "_get_proxy_url", lambda: "https://proxy.invalid")
+    monkeypatch.setattr(runner, "_proxy_stream_consumer", lambda *_: None)
+    entered = {name: asyncio.Event() for name in completion_order}
+    release = {name: asyncio.Event() for name in completion_order}
+    created, patched = [], []
+    owner = None
+
+    async def create(_chat, body):
+        name = f"card-{len(created)}"
+        created.append(name)
+        return SimpleNamespace(success=True, message_id=name)
+
+    async def patch(name, body):
+        patched.append((owner, name, body["text"]))
+        return SimpleNamespace(success=True, message_id=name)
+
+    class Response:
+        status = 200
+        def __init__(self, name):
+            self.name, self.content = name, self
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_):
+            pass
+        async def iter_any(self):
+            entered[self.name].set()
+            await release[self.name].wait()
+            yield b'data: {"choices":[{"delta":{"content":"answer"}}]}\ndata: [DONE]\n'
+
+    class Session:
+        def __init__(self, **_):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_):
+            pass
+        def post(self, _url, *, json, headers):
+            return Response(json["messages"][-1]["content"])
+
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    adapter._create_message = AsyncMock(side_effect=create)
+    adapter._patch_message = AsyncMock(side_effect=patch)
+
+    async def handler(event):
+        result = await runner._run_agent(
+            message=event.text, context_prompt="", history=[], source=event.source,
+            session_id=event.text, session_key=event.text, event_message_id=event.message_id)
+        await runner._hmwa_stop_typing_for_turn(event, event.source)
+        return result["final_response"]
+
+    adapter.set_message_handler(handler)
+    events = {
+        "person": MessageEvent(text="person", source=_source(), message_id="person-message"),
+        "watch": MessageEvent(text="watch", source=_source(), internal=True,
+                              metadata={"notification_origin": "process_registry_synthetic"}),
+    }
+    tasks = []
+    try:
+        for name in ("person", "watch"):
+            tasks.append(asyncio.create_task(adapter._process_message_in_task(events[name], name)))
+            await asyncio.wait_for(entered[name].wait(), 5)
+        for name in completion_order:
+            owner = name
+            release[name].set()
+            await asyncio.wait_for(tasks[0 if name == "person" else 1], 5)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert len(created) == 2
+    assert patched == [(name, created[0 if name == "person" else 1], "answer")
+                       for name in completion_order]
+    assert not adapter._typing_messages
+    assert not adapter._typing_card_inflight
+    assert not adapter._orphan_typing_messages
+    assert all("_hermes_turn_id" not in event.metadata for event in events.values())
+
+
+@pytest.mark.asyncio
+async def test_real_runner_queued_anchorless_followup(adapter, monkeypatch, tmp_path):
+    """A finished opener must never own the queued synthetic turn's typing card."""
+    from tests.gateway.test_queued_followup_processing_hooks import (
+        _make_runner, _install_fake_agent, _TwoTurnAgent,
+    )
+    _TwoTurnAgent.calls = []
+    _install_fake_agent(monkeypatch, tmp_path, _TwoTurnAgent)
+    runner = _make_runner(adapter)
+    created, patches = [], []
+
+    async def create(_chat, _body):
+        name = f"card-{len(created)}"
+        created.append(name)
+        return SimpleNamespace(success=True, message_id=name)
+
+    async def patch(name, body):
+        patches.append((name, body["text"]))
+        return SimpleNamespace(success=True, message_id=name)
+
+    adapter._create_message = AsyncMock(side_effect=create)
+    adapter._patch_message = AsyncMock(side_effect=patch)
+    first = MessageEvent(text="first", source=_source(), message_id="person-message")
+    queued = MessageEvent(text="queued", source=_source(), internal=True,
+                          metadata={"notification_origin": "process_registry_synthetic"})
+    key = runner._session_key_for_source(first.source)
+    adapter._pending_messages[key] = queued
+
+    async def handler(event):
+        result = await runner._run_agent(
+            message=event.text, context_prompt="", history=[], source=event.source,
+            session_id="queued-test", session_key=key, event_message_id=event.message_id)
+        await runner._hmwa_stop_typing_for_turn(event, event.source)
+        return None if result.get("already_sent") else result["final_response"]
+
+    adapter.set_message_handler(handler)
+    await adapter._process_message_in_task(first, key)
+    assert _TwoTurnAgent.calls == ["first", "queued"]
+    assert len(created) == 2, (created, patches, adapter._typing_messages)
+    assert patches == [(created[0], "done-1"), (created[1], "done-2")]
+    assert not adapter._typing_messages
+    assert not adapter._typing_card_inflight
+    assert not adapter._orphan_typing_messages
+    assert first._hermes_turn_id != queued._hermes_turn_id
+    assert "_hermes_turn_id" not in queued.metadata
+
+
+@pytest.mark.asyncio
+async def test_producer_google_chat_turn_closes_its_own_card(adapter):
+    """Complete-only Google Chat still needs the producer's delivery completion hook."""
+    import asyncio
+    from gateway.session_producer_lifecycle import _open
+
+    created = asyncio.Event()
+    async def create(_chat, _body):
+        created.set()
+        return SimpleNamespace(success=True, message_id="producer-card")
+    adapter._create_message = AsyncMock(side_effect=create)
+    authority = SimpleNamespace(
+        producer_turns={"admission": None},
+        runner=SimpleNamespace(_adapter_for_source=lambda _: adapter))
+    event = MessageEvent(text="watch", source=_source(), internal=True)
+    bracket = await _open(authority, {"admission_id": "admission"}, event)
+    try:
+        await asyncio.wait_for(created.wait(), 5)
+    finally:
+        await bracket.close(ProcessingOutcome.SUCCESS)
+    assert [call.args for call in adapter._patch_message.await_args_list] == [("producer-card", {"text": "·"})]
+    assert not adapter._typing_messages
+
+
+def test_private_turn_identity_never_reaches_other_platform_metadata():
+    from gateway.platforms.base import _thread_metadata_for_event
+    from gateway.platforms.helpers import event_turn_scope
+
+    owner = MessageEvent(text="person", source=_source())
+    foreign = MessageEvent(text="person", source=SessionSource(
+        platform=Platform.TELEGRAM, chat_id="other", thread_id="thread"),
+        metadata={"_hermes_turn_id": "untrusted"})
+    with event_turn_scope(owner):
+        outgoing = _thread_metadata_for_event(foreign)
+    assert "_hermes_turn_id" not in outgoing
+    assert "_hermes_turn_id" not in owner.metadata
+    assert not hasattr(foreign, "_hermes_turn_id")

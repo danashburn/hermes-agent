@@ -37,6 +37,34 @@ def ensure_event_turn_identity(event: MessageEvent) -> str:
     return turn_id
 
 
+_current_turn_event = contextvars.ContextVar("gateway_turn_event", default=None)
+
+
+@contextlib.contextmanager
+def event_turn_scope(event):
+    """Keep the executing event private, including across nested queued turns."""
+    ensure_event_turn_identity(event)
+    token = _current_turn_event.set(event)
+    try:
+        yield
+    finally:
+        _current_turn_event.reset(token)
+
+
+def current_turn_event():
+    return _current_turn_event.get()
+
+
+def turn_metadata_for_source(source, metadata, event=None):
+    """Add ownership only to Google Chat egress metadata, never admission metadata."""
+    if str(getattr(source.platform, "value", source.platform)) != "google_chat":
+        return metadata
+    event = event if event is not None else current_turn_event()
+    if event is None:
+        return metadata
+    return {**(metadata or {}), "_hermes_turn_id": ensure_event_turn_identity(event)}
+
+
 class MessageDeduplicator:
     """TTL-based message deduplication cache (``if dedup.is_duplicate(msg_id): return``)."""
 

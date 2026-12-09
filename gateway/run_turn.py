@@ -151,9 +151,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
 
-    def _event_thread_metadata(self, event, source):
+    def _event_thread_metadata(self, event, source, *, for_delivery=True):
         """Thread metadata for a send that replies to ``event`` on ``source``."""
-        return self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
+        from gateway.platforms.helpers import turn_metadata_for_source
+        queued = getattr(event, "_google_chat_queued_events", ()) if for_delivery else ()
+        owner = queued[-1] if queued else event
+        return turn_metadata_for_source(
+            source, self._thread_metadata_for_source(source, self._reply_anchor_for_event(event)), owner)
 
     @staticmethod
     def _pop_post_delivery_callback(adapter, key, generation):
@@ -166,6 +170,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
+        from gateway.platforms.helpers import event_turn_scope
+        with event_turn_scope(event):
+            return await self._handle_message_with_agent_in_turn(event, source, _quick_key, run_generation)
+
+    async def _handle_message_with_agent_in_turn(self, event, source, _quick_key, run_generation):
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
         logger.info(
@@ -646,7 +655,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             headers["X-Hermes-Session-Id"] = session_id
         body = {"model": "hermes-agent", "messages": api_messages, "stream": True}
 
-        _thread_metadata: Optional[dict[str, Any]] = self._thread_metadata_for_source(source, event_message_id)
+        from gateway.platforms.helpers import turn_metadata_for_source
+        _thread_metadata = turn_metadata_for_source(
+            source, self._thread_metadata_for_source(source, event_message_id))
         _stream_consumer = (
             None if scheduled_heartbeat
             else self._proxy_stream_consumer(source, event_message_id, _thread_metadata, _run_still_current)
@@ -768,8 +779,17 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     ) -> dict[str, Any]:
         """Profile-scoping wrapper around ``_run_agent_inner`` (same keyword parameters; pass-through
         when multiplexing is off)."""
-        with self._profile_scope_for_source(source):
-            return await self._run_agent_inner(message, context_prompt, history, source, session_id, **turn_kwargs)
+        from gateway.platforms.helpers import current_turn_event, event_turn_scope
+        event = turn_kwargs.pop("turn_event", None) or current_turn_event()
+        if event is None:
+            event = MessageEvent(text=message, source=source, message_id=turn_kwargs.get("event_message_id"))
+        with self._profile_scope_for_source(source), event_turn_scope(event):
+            result = await self._run_agent_inner(message, context_prompt, history, source, session_id, **turn_kwargs)
+            if source.platform == Platform("google_chat") and isinstance(result, dict):
+                queued = result.pop("_google_chat_queued_events", None)
+                if queued:
+                    event._google_chat_queued_events = queued
+            return result
 
     def _run_agent_display_settings(self, source: SessionSource) -> GatewayRunner._RunAgentDisplay:
         """Resolve per-platform display, progress, status and streaming-surface settings for a turn."""
@@ -1027,7 +1047,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             {"thread_id": _progress_thread_id, "reply_to_message_id": event_message_id}
             if _reply_anchored and source.thread_id and event_message_id else self._thread_metadata_for_progress(
                 source, event_message_id, _progress_thread_id, _relay_prospective_thread_id))
-        return _progress_metadata, _progress_reply_to, _status_thread_metadata
+        from gateway.platforms.helpers import turn_metadata_for_source
+        return (turn_metadata_for_source(source, _progress_metadata), _progress_reply_to,
+                turn_metadata_for_source(source, _status_thread_metadata))
 
     async def _run_agent_write_tool_log(self, log_queue: Any) -> None:
         """Drain log_queue and append tool-call lines to tool_calls.log (tool_progress=log).
@@ -1702,11 +1724,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if _pk:
                 _completed_turns.discard(_pk)
 
-        # Restart the typing indicator; the outer typing task may be stale.
-        if _clear_adapter:
+        # Every recursive turn owns a fresh event, even an event-less steer.
+        from gateway.platforms.helpers import ensure_event_turn_identity
+        next_event = pending_event if pending_event is not None else MessageEvent(text=next_message or "", source=next_source)
+        ensure_event_turn_identity(next_event)
+        next_metadata = self._event_thread_metadata(next_event, next_source)
+        _next_adapter = self._delivery_adapter_for(next_source)
+        if _next_adapter:
             with suppress(Exception):
-                await _clear_adapter.send_typing(source.chat_id, metadata=typing_metadata_for_turn(
-                    _clear_adapter, source.chat_id, next_message_id, _status_thread_metadata))
+                await _next_adapter.send_typing(next_source.chat_id, metadata=typing_metadata_for_turn(
+                    _next_adapter, next_source.chat_id, next_message_id, next_metadata))
 
         # Re-baseline the cached agent's message_count snapshot before recursing into the in-band queued
         # (/queue) follow-up turn. The first turn has completed and flushed its own user + assistant rows to
@@ -1733,6 +1760,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     source=next_source, session_id=session_id, session_key=next_session_key,
                     run_generation=run_generation, _interrupt_depth=_interrupt_depth + 1,
                     event_message_id=next_message_id, inbound_message_id=next_inbound_id,
+                    turn_event=next_event,
                     channel_prompt=next_channel_prompt, message_type=next_message_type,
                     persist_user_message=next_persist_message, persist_user_display_kind=next_display_kind,
                     reply_expected=next_reply_expected, persist_user_display_metadata={
@@ -1740,16 +1768,23 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
                 )
         except asyncio.CancelledError:
+            if next_source.platform == Platform("google_chat") and _next_adapter:
+                await _next_adapter.on_processing_complete(next_event, _followup_cancel_outcome(_next_adapter))
             await _run_followup_processing_hook(
                 _hook_adapter, pending_event, "on_processing_complete", _followup_cancel_outcome(_hook_adapter))
             raise
         except BaseException:
+            if next_source.platform == Platform("google_chat") and _next_adapter:
+                await _next_adapter.on_processing_complete(next_event, ProcessingOutcome.FAILURE)
             await _run_followup_processing_hook(
                 _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.FAILURE)
             raise
         await _run_followup_processing_hook(
             _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
         merged = _preserve_queued_followup_history_offset(result, followup_result)
+        if next_source.platform == Platform("google_chat"):
+            # Completion belongs to the delivery bracket, after the final answer is sent.
+            merged["_google_chat_queued_events"] = [next_event, *getattr(next_event, "_google_chat_queued_events", ())]
         # The TERMINAL turn of the chain owns the ledger identity for the outer final send, which
         # the adapter brackets against the event that OPENED the chain. Without this the terminal
         # reply is recorded under the first message's id, so a first reply that was refused (flood

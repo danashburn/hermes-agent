@@ -74,7 +74,10 @@ class _Bracket:
         self.closed = True
         await self.stop_typing()
         if self.hooks:
-            await self.adapter._run_processing_hook('on_processing_complete', self.event, outcome)
+            if str(getattr(self.event.source.platform, 'value', self.event.source.platform)) == 'google_chat':
+                await self.adapter._complete_message_turns(self.event, outcome, None, self.metadata)
+            else:
+                await self.adapter._run_processing_hook('on_processing_complete', self.event, outcome)
 
 
 async def _open(authority, row, event):
@@ -88,7 +91,8 @@ async def _open(authority, row, event):
     from gateway.run_turn_followup_ack import _followup_processing_hooks_apply
     adapter = authority.runner._adapter_for_source(event.source)
     typing = adapter is not None and type(adapter).send_typing is not BasePlatformAdapter.send_typing
-    hooks = _followup_processing_hooks_apply(adapter, event)
+    hooks = _followup_processing_hooks_apply(adapter, event) or (
+        adapter is not None and str(getattr(event.source.platform, 'value', event.source.platform)) == 'google_chat')
     if not (typing or hooks):
         turns.pop(row['admission_id'], None)
         return None

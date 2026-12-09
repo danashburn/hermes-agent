@@ -122,7 +122,8 @@ def _thread_metadata_for_source(source, reply_to_message_id: str | None = None) 
     if scope_id:
         metadata["slack_team_id"] = str(scope_id)
     if not metadata:
-        return None
+        from gateway.platforms.helpers import turn_metadata_for_source
+        return turn_metadata_for_source(source, None)
     if platform == "telegram" and getattr(source, "chat_type", None) == "dm":
         metadata["telegram_dm_topic_reply_fallback"] = True
         if str(thread_id) not in {"", "1"}:
@@ -135,17 +136,16 @@ def _thread_metadata_for_source(source, reply_to_message_id: str | None = None) 
     profile = str(getattr(source, "profile", None) or "").strip()
     if profile:
         metadata["hermes_profile"] = profile
-    return metadata
+    from gateway.platforms.helpers import turn_metadata_for_source
+    return turn_metadata_for_source(source, metadata)
 
 
-def _thread_metadata_for_event(event) -> dict | None:
+def _thread_metadata_for_event(event, *, for_delivery=False) -> dict | None:
     """``_thread_metadata_for_source`` for an event, anchored on its reply id."""
     metadata = _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
-    turn_id = getattr(event, "_hermes_turn_id", None)
-    if turn_id and _platform_name(getattr(event.source, "platform", None)) == "google_chat":
-        metadata = dict(metadata or {})
-        metadata["_hermes_turn_id"] = turn_id
-    return metadata
+    from gateway.platforms.helpers import turn_metadata_for_source
+    queued = getattr(event, "_google_chat_queued_events", ()) if for_delivery else ()
+    return turn_metadata_for_source(event.source, metadata, queued[-1] if queued else event)
 
 
 def _mark_notify_metadata(metadata: dict | None) -> dict:
@@ -4323,8 +4323,20 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     async def _process_message_in_task(self, event: MessageEvent, session_key: str) -> None:
         """Body of ``_process_message_background``."""
-        from gateway.platforms.helpers import ensure_event_turn_identity
-        ensure_event_turn_identity(event)
+        from gateway.platforms.helpers import event_turn_scope
+        with event_turn_scope(event):
+            await self._process_message_in_turn(event, session_key)
+
+    async def _complete_message_turns(self, event, outcome, typing_task, typing_metadata):
+        if _platform_name(event.source.platform) == "google_chat":
+            await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=typing_metadata, event=event)
+        await self._run_processing_hook("on_processing_complete", event, outcome)
+        for queued in getattr(event, "_google_chat_queued_events", ()):
+            metadata = _thread_metadata_for_event(queued)
+            await self._stop_typing_with_metadata(queued.source.chat_id, metadata)
+            await self._run_processing_hook("on_processing_complete", queued, outcome)
+
+    async def _process_message_in_turn(self, event: MessageEvent, session_key: str) -> None:
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
 
         def _record_delivery(result):
@@ -4367,7 +4379,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     response, event, session_key, is_ephemeral_response=is_ephemeral_response)
                 text_content, media_files = extracted.text_content, extracted.media_files
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
-                _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
+                _final_thread_metadata = _mark_notify_metadata(_thread_metadata_for_event(event, for_delivery=True))
                 _tts_paths, _tts_requested_path = [], None
                 if self._wants_auto_tts(
                         event, session_key, interrupt_event, text_content, media_files):
@@ -4411,9 +4423,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(
                 session_key, getattr(interrupt_event, "_hermes_run_generation", None),
                 event=event) or "")
-            await self._run_processing_hook(
-                "on_processing_complete", event,
-                ProcessingOutcome.SUCCESS if processing_ok else ProcessingOutcome.FAILURE)
+            await self._complete_message_turns(event,
+                ProcessingOutcome.SUCCESS if processing_ok else ProcessingOutcome.FAILURE,
+                typing_task, _typing_metadata)
             # Force-flush an unfired debounce timer so this task hands off to a fresh drain task.
             # Clear the Event BEFORE the stop-typing await so concurrent inbound sees a live guard.
             await self._flush_text_debounce_now(session_key)
@@ -4430,12 +4442,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 return  # Drain task owns the session now.
         except asyncio.CancelledError:
             expected = asyncio.current_task() in self._expected_cancelled_tasks
-            await self._run_processing_hook(
-                "on_processing_complete", event,
-                ProcessingOutcome.CANCELLED if expected else ProcessingOutcome.FAILURE)
+            await self._complete_message_turns(event,
+                ProcessingOutcome.CANCELLED if expected else ProcessingOutcome.FAILURE,
+                typing_task, _typing_metadata)
             raise
         except BaseException as e:
-            await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
+            await self._complete_message_turns(event, ProcessingOutcome.FAILURE, typing_task, _typing_metadata)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
             await self._notify_turn_error(event, e)
             from hermes_cli.config_backend import ConfigBackendUnavailable as _outage  # this turn only
