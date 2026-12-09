@@ -154,7 +154,8 @@ async def test_anchorless_watch_overlap_replay_keeps_each_turns_card(adapter, co
     event_b = MessageEvent(text="watch turn B", source=_source(), metadata={"thread_id": _THREAD_ONE})
     ensure_event_turn_identity(event_a)
     ensure_event_turn_identity(event_b)
-    assert event_a.metadata["_hermes_turn_id"] != event_b.metadata["_hermes_turn_id"]
+    assert event_a._hermes_turn_id != event_b._hermes_turn_id
+    assert "_hermes_turn_id" not in event_a.metadata
     metadata_a = _thread_metadata_for_event(event_a)
     metadata_b = _thread_metadata_for_event(event_b)
     await adapter.send_typing(_SPACE, metadata=metadata_a)

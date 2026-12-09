@@ -1479,9 +1479,12 @@ class GoogleChatAdapter(BasePlatformAdapter):
         if event.source is None:
             return
         chat_id = event.source.chat_id
+        turn_metadata = dict(getattr(event, "metadata", None) or {})
+        if getattr(event, "_hermes_turn_id", None):
+            turn_metadata["_hermes_turn_id"] = event._hermes_turn_id
         typing_key = self._typing_card_key(
             chat_id, event.source.thread_id,
-            self._typing_turn_id(getattr(event, "metadata", None), getattr(event, "message_id", None)),
+            self._typing_turn_id(turn_metadata, getattr(event, "message_id", None)),
         )
         try:
             current = self._typing_messages.pop(typing_key, None)

@@ -141,8 +141,8 @@ def _thread_metadata_for_source(source, reply_to_message_id: str | None = None) 
 def _thread_metadata_for_event(event) -> dict | None:
     """``_thread_metadata_for_source`` for an event, anchored on its reply id."""
     metadata = _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
-    turn_id = (getattr(event, "metadata", None) or {}).get("_hermes_turn_id")
-    if turn_id:
+    turn_id = getattr(event, "_hermes_turn_id", None)
+    if turn_id and _platform_name(getattr(event.source, "platform", None)) == "google_chat":
         metadata = dict(metadata or {})
         metadata["_hermes_turn_id"] = turn_id
     return metadata
