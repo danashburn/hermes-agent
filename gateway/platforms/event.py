@@ -163,6 +163,9 @@ class MessageEvent:
     # A turn the gateway already accepted (queued, or produced by a slash command): ``/mute`` never
     # re-judges it on replay, so a ``/queue`` sent while muted still runs.
     _mute_exempt: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    # Gateway-owned identity for per-turn adapter state (for example Google Chat typing cards).
+    # It is never deserialized from ingress metadata or included in event serialization.
+    _typing_turn_id: Optional[str] = field(default=None, init=False, repr=False, compare=False)
 
     def set_turn_origin(self, origin: Any) -> None:
         """Name the Hermes producer of this event's input; any value outside ``TURN_ORIGINS`` is none."""

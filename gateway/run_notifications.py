@@ -965,8 +965,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # The event's reply anchor was intentionally cleared above; card ownership still needs
             # a stable per-turn identity from the moment this notification is admitted.
             turn_id = str(metadata.get("_typing_turn_id") or uuid.uuid4().hex)
-            metadata["_typing_turn_id"] = turn_id
+            synth_event._typing_turn_id = turn_id
             source._typing_turn_id = turn_id
+            if getattr(type(adapter), "status_metadata_uses_turn_identity", False):
+                metadata["_typing_turn_id"] = turn_id
             synth_event.set_turn_origin(_process_event_turn_origin(evt))
             _drop_late_watch = getattr(adapter, "drop_late_watch_notification", None)
             if callable(_drop_late_watch) and _drop_late_watch(synth_event):

@@ -4336,12 +4336,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         from gateway.platforms.base_session_command import guard_under_commands  # the guard it was scheduled under
         interrupt_event = guard_under_commands(self._active_sessions.get(session_key)) or asyncio.Event()
         self._active_sessions.setdefault(session_key, interrupt_event)  # an in-flight command keeps its own
-        turn_id = (getattr(event.source, "_typing_turn_id", None)
+        turn_id = (event._typing_turn_id or getattr(event.source, "_typing_turn_id", None)
                    or (event.metadata or {}).get("_typing_turn_id") or uuid.uuid4().hex)
-        event.metadata = dict(event.metadata or {}, _typing_turn_id=str(turn_id))
-        event.source._typing_turn_id = str(turn_id)
+        event._typing_turn_id = str(turn_id)
         _thread_metadata = _thread_metadata_for_event(event)
-        _thread_metadata = dict(_thread_metadata or {}, _typing_turn_id=str(turn_id))
+        if getattr(type(self), "status_metadata_uses_turn_identity", False):
+            event.metadata = dict(event.metadata or {}, _typing_turn_id=str(turn_id))
+            event.source._typing_turn_id = str(turn_id)
+            _thread_metadata = dict(_thread_metadata or {}, _typing_turn_id=str(turn_id))
         _typing_metadata = typing_metadata_for_turn(  # fixed now: a later inbound must not move it
             self, event.source.chat_id, _reply_anchor_for_event(event), _thread_metadata)
         typing_task = self._start_typing_refresh(event, interrupt_event, _typing_metadata)

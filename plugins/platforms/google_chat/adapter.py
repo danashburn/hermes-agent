@@ -1472,9 +1472,13 @@ class GoogleChatAdapter(BasePlatformAdapter):
             return
         chat_id = event.source.chat_id
         thread_id = getattr(event.source, "thread_id", None)
-        turn_id = (getattr(getattr(event, "source", None), "_typing_turn_id", None)
-                   or (getattr(event, "metadata", None) or {}).get("_typing_turn_id")
-                   or getattr(event, "reply_anchor_override", None) or getattr(event, "message_id", None))
+        source_turn_id = getattr(getattr(event, "source", None), "_typing_turn_id", None)
+        event_turn_id = (getattr(event, "metadata", None) or {}).get("_typing_turn_id")
+        turn_id = source_turn_id if isinstance(source_turn_id, str) and source_turn_id else None
+        if not turn_id and isinstance(event_turn_id, str) and event_turn_id:
+            turn_id = event_turn_id
+        if not turn_id:
+            turn_id = getattr(event, "reply_anchor_override", None) or getattr(event, "message_id", None)
         typing_key = self._typing_key(chat_id, thread_id, turn_id)
         try:
             current = self._typing_messages.pop(typing_key, None)
