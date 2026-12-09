@@ -1187,6 +1187,43 @@ class TestDan1744Regressions:
         event.source.thread_id = "spaces/S/threads/T"
         assert adapter.drop_late_watch_notification(event) is False
 
+    @pytest.mark.asyncio
+    async def test_cron_text_send_leaves_persons_thread_card_untouched(self, adapter):
+        typing_key = ("spaces/S", "spaces/S/threads/T", None)
+        adapter._typing_messages[typing_key] = "spaces/S/messages/THINK"
+        adapter._patch_message = AsyncMock()
+        adapter._create_message = AsyncMock(return_value=MagicMock(success=True, message_id="cron"))
+
+        result = await adapter.send(
+            "spaces/S", "scheduled report",
+            metadata={"job_id": "daily", "thread_id": "spaces/S/threads/T"},
+        )
+
+        assert result.success
+        adapter._patch_message.assert_not_awaited()
+        adapter._create_message.assert_awaited_once()
+        assert adapter._typing_messages[typing_key] == "spaces/S/messages/THINK"
+
+    @pytest.mark.asyncio
+    async def test_successful_slash_command_stranded_card_gets_dot(self, adapter, monkeypatch):
+        from plugins.platforms.google_chat import adapter as google_chat
+
+        event = MagicMock()
+        event.source.chat_id = "spaces/S"
+        event.source.thread_id = "spaces/S/threads/T"
+        event.message_id = "M1"
+        event.reply_anchor_override = None
+        event.text = "/help"
+        adapter._typing_messages[("spaces/S", "spaces/S/threads/T", "M1")] = "spaces/S/messages/THINK"
+        adapter._patch_message = AsyncMock(return_value=MagicMock(success=True, message_id="patched"))
+        alert = MagicMock()
+        monkeypatch.setattr(google_chat, "_owner_alert", alert)
+
+        await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+
+        adapter._patch_message.assert_awaited_once_with("spaces/S/messages/THINK", {"text": "·"})
+        alert.assert_not_called()
+
 # ===========================================================================
 # edit_message / delete_message — required by gateway tool-progress + streaming
 # ===========================================================================

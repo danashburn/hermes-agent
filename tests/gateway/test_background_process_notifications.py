@@ -303,6 +303,32 @@ async def test_late_watch_notification_uses_adapter_drop_receipt_before_admissio
 
 
 @pytest.mark.asyncio
+async def test_unanswered_watch_notification_still_reaches_adapter(monkeypatch, tmp_path):
+    from gateway.session import SessionSource
+    import gateway.session_authorities as authorities
+
+    runner = _build_runner(monkeypatch, tmp_path, "all")
+    adapter = runner.adapters[Platform.TELEGRAM]
+    handler = adapter.handle_message
+    drop = MagicMock(return_value=False)
+    adapter.drop_late_watch_notification = drop
+    source = SessionSource(
+        platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", thread_id="42",
+    )
+    monkeypatch.setattr(runner, "_build_process_event_source", MagicMock(return_value=source))
+    monkeypatch.setattr(runner, "_resolve_injection_adapter", MagicMock(return_value=adapter))
+    monkeypatch.setattr(authorities, "active_authority", lambda _runner: None)
+
+    accepted = await runner._inject_watch_notification(
+        "[SYSTEM: Background process matched]", {"session_id": "proc_watch"},
+    )
+
+    assert accepted is True
+    drop.assert_called_once()
+    handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_post_turn_watch_drain_off_consumes_without_injecting(monkeypatch, tmp_path):
     runner = _build_runner(monkeypatch, tmp_path, "off")
     adapter = runner.adapters[Platform.TELEGRAM]
