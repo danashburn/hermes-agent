@@ -93,6 +93,75 @@ async def test_overlapping_threads_keep_their_own_thinking_cards(adapter):
     assert [call.args[0] for call in adapter._patch_message.await_args_list] == ["spaces/S/messages/CARD1"]
 
 
+def _typing_metadata_for(adapter, turn_id):
+    return {"thread_id": _THREAD_ONE, "_google_chat_turn_id": turn_id}
+
+
+def test_status_metadata_for_turn_carries_event_identity(adapter):
+    metadata = adapter.status_metadata_for_turn(_SPACE, "TURN_A", {"thread_id": _THREAD_ONE})
+
+    assert metadata == {"thread_id": _THREAD_ONE, "_google_chat_turn_id": "TURN_A"}
+
+
+@pytest.mark.asyncio
+async def test_same_thread_watch_overlap_replay_keeps_each_turns_card(adapter):
+    """Replay of the 18:29Z sequence: A completes after same-thread B starts."""
+    created = []
+
+    async def create_card(_chat_id, _body):
+        message_id = f"spaces/S/messages/CARD{len(created) + 1}"
+        created.append(message_id)
+        return SimpleNamespace(success=True, message_id=message_id)
+
+    adapter._create_message = AsyncMock(side_effect=create_card)
+    turn_a_metadata = _typing_metadata_for(adapter, "TURN_A")
+    await adapter.send_typing(_SPACE, metadata=turn_a_metadata)
+    await adapter.send(_SPACE, "answer A", reply_to="TURN_A", metadata=turn_a_metadata)
+    await adapter.stop_typing(_SPACE, metadata=turn_a_metadata)
+    await adapter.send_typing(_SPACE, metadata=_typing_metadata_for(adapter, "TURN_B"))
+
+    await adapter.on_processing_complete(
+        MessageEvent(text="answer A", message_id="TURN_A", source=_source()),
+        ProcessingOutcome.SUCCESS,
+    )
+
+    assert adapter._patch_message.await_args_list[0].args == (created[0], {"text": "answer A"})
+    assert adapter._typing_messages
+
+    await adapter.on_processing_complete(
+        MessageEvent(text="answer B", message_id="TURN_B", source=_source()),
+        ProcessingOutcome.SUCCESS,
+    )
+    assert [call.args[0] for call in adapter._patch_message.await_args_list] == created
+
+
+@pytest.mark.asyncio
+async def test_same_thread_turn_b_can_finish_before_turn_a(adapter):
+    created = []
+
+    async def create_card(_chat_id, _body):
+        message_id = f"spaces/S/messages/CARD{len(created) + 1}"
+        created.append(message_id)
+        return SimpleNamespace(success=True, message_id=message_id)
+
+    adapter._create_message = AsyncMock(side_effect=create_card)
+    await adapter.send_typing(_SPACE, metadata=_typing_metadata_for(adapter, "TURN_A"))
+    await adapter.send_typing(_SPACE, metadata=_typing_metadata_for(adapter, "TURN_B"))
+
+    await adapter.on_processing_complete(
+        MessageEvent(text="answer B", message_id="TURN_B", source=_source()),
+        ProcessingOutcome.SUCCESS,
+    )
+    assert adapter._patch_message.await_args.args == (created[1], {"text": "·"})
+    assert len(adapter._typing_messages) == 1
+
+    await adapter.on_processing_complete(
+        MessageEvent(text="answer A", message_id="TURN_A", source=_source()),
+        ProcessingOutcome.SUCCESS,
+    )
+    assert [call.args[0] for call in adapter._patch_message.await_args_list] == [created[1], created[0]]
+
+
 @pytest.mark.asyncio
 async def test_late_watch_notification_after_answer_is_accepted_and_dropped(adapter, caplog, monkeypatch):
     caplog.set_level(logging.INFO, logger="gateway.platforms.google_chat")
@@ -168,7 +237,7 @@ async def test_successful_card_send_marks_thread_answered(adapter):
 async def test_slash_command_stranded_card_gets_dot_without_sorry(adapter, monkeypatch):
     from plugins.platforms.google_chat import adapter as module
 
-    monkeypatch.setattr(module, "_owner_alert", lambda *_: pytest.fail("slash command raised owner alert"))
+    monkeypatch.setattr(module, "_owner_alert", lambda *_: pytest.fail("slash command raised owner alert"), raising=False)
     adapter._typing_messages[(_SPACE, _THREAD_ONE)] = "spaces/S/messages/SLASH"
     event = MessageEvent(text="/help", source=_source())
 
