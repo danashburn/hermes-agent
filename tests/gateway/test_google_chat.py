@@ -1077,6 +1077,8 @@ class TestDan1744Regressions:
 
     @pytest.mark.asyncio
     async def test_overlapping_threads_and_turns_keep_typing_cards_separate(self, adapter):
+        from types import SimpleNamespace
+
         created = []
 
         async def create(_chat_id, body):
@@ -1094,6 +1096,17 @@ class TestDan1744Regressions:
 
         assert len(created) == 3
         assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T1", "M1")] == created[0][0]
+        assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T2", "M2")] == created[1][0]
+        assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T1", "M3")] == created[2][0]
+
+        adapter._patch_message = AsyncMock(return_value=MagicMock(success=True, message_id="patched"))
+        first_turn = SimpleNamespace(
+            source=SimpleNamespace(chat_id="spaces/S", thread_id="spaces/S/threads/T1"),
+            message_id="M1", reply_anchor_override=None, text="question",
+        )
+        await adapter.on_processing_complete(first_turn, ProcessingOutcome.SUCCESS)
+
+        adapter._patch_message.assert_awaited_once_with(created[0][0], {"text": "·"})
         assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T2", "M2")] == created[1][0]
         assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T1", "M3")] == created[2][0]
 
