@@ -326,6 +326,21 @@ async def execute_admission(authority, ref, row):
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
             event = restore_local_automation(authority, ref, row)
+    if str(getattr(event.source.platform, 'value', event.source.platform)) == 'google_chat':
+        from gateway.platforms.helpers import ensure_event_turn_identity
+        original = _registry(authority, 'google_chat_turn_events').get(row['admission_id']) if native else None
+        if original is not None:
+            # Runtime-only bridge: the committed envelope remains platform-neutral.
+            event._hermes_turn_id = ensure_event_turn_identity(original)
+            event._google_chat_lifecycle_root = original
+            queued = getattr(original, '_google_chat_queued_events', None)
+            if queued is None:
+                queued = original._google_chat_queued_events = []
+            event._google_chat_queued_events = queued
+        if not native:
+            # A recovered row or abandoned native waiter has no adapter task to close its card.
+            from gateway.session_producer_lifecycle import _turns
+            _turns(authority).setdefault(row['admission_id'], None)
     # The claim passed the admission gate, which refuses once a drain begins: a wake claimed here was
     # receipted before any drain and is never re-sent, so a drain starting now runs it rather than
     # answering it with the drain notice and settling it completed unrun (#138123, authority route).
@@ -409,6 +424,7 @@ async def execute_admission(authority, ref, row):
             await _hand_over_turn_marker(authority, row['admission_id'], event)
             return response
     finally:
+        _registry(authority, 'google_chat_turn_events').pop(row['admission_id'], None)
         if not native:
             # No adapter task awaits this turn to run its post-delivery callbacks: the drain runs them
             # once the turn settled and its reply went out (``fire_post_delivery``).

@@ -38,17 +38,33 @@ def ensure_event_turn_identity(event: MessageEvent) -> str:
 
 
 _current_turn_event = contextvars.ContextVar("gateway_turn_event", default=None)
+_turn_root_event = contextvars.ContextVar("gateway_turn_root_event", default=None)
 
 
 @contextlib.contextmanager
-def event_turn_scope(event):
+def event_turn_scope(event, *, new_root=False):
     """Keep the executing event private, including across nested queued turns."""
     ensure_event_turn_identity(event)
     token = _current_turn_event.set(event)
+    root_token = None
+    if new_root or _turn_root_event.get() is None:
+        root_token = _turn_root_event.set(getattr(event, "_google_chat_lifecycle_root", event))
     try:
         yield
     finally:
+        if root_token is not None:
+            _turn_root_event.reset(root_token)
         _current_turn_event.reset(token)
+
+
+def register_queued_turn(event):
+    """The delivery owner knows each follower before typing startup can be cancelled."""
+    root = _turn_root_event.get()
+    if root is not None:
+        queued = getattr(root, "_google_chat_queued_events", None)
+        if queued is None:
+            queued = root._google_chat_queued_events = []
+        queued.append(event)
 
 
 def current_turn_event():

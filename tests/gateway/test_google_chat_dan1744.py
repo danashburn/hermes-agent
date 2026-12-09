@@ -512,3 +512,155 @@ def test_private_turn_identity_never_reaches_other_platform_metadata():
     assert "_hermes_turn_id" not in outgoing
     assert "_hermes_turn_id" not in owner.metadata
     assert not hasattr(foreign, "_hermes_turn_id")
+
+
+@pytest.mark.asyncio
+async def test_refresh_during_answer_patch_does_not_create_another_card(adapter):
+    import asyncio
+    from gateway.platforms.base import _thread_metadata_for_event
+    from gateway.platforms.helpers import ensure_event_turn_identity
+    event = MessageEvent(text="person", source=_source())
+    ensure_event_turn_identity(event)
+    metadata = _thread_metadata_for_event(event)
+    await adapter.send_typing(_SPACE, metadata=metadata)
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def patch(name, _body):
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(success=True, message_id=name)
+    adapter._patch_message.side_effect = patch
+    task = asyncio.create_task(adapter.send(_SPACE, "answer", metadata=metadata))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        # A concurrent turn's stop can release the shared transport pause.
+        await adapter._stop_typing_refresh(_SPACE, metadata={"thread_id": _THREAD_ONE, "_hermes_turn_id": "other"})
+        await adapter.send_typing(_SPACE, metadata=metadata)
+    finally:
+        release.set()
+        await task
+    await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+    assert adapter._create_message.await_count == 1
+    assert not adapter._typing_messages
+
+
+@pytest.mark.asyncio
+async def test_completion_reaps_a_card_created_after_refresh_cancellation(adapter):
+    import asyncio
+    from gateway.platforms.base import _thread_metadata_for_event
+    from gateway.platforms.helpers import ensure_event_turn_identity
+    event = MessageEvent(text="watch", source=_source(), internal=True)
+    ensure_event_turn_identity(event)
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def create(_chat, _body):
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(success=True, message_id="late-card")
+    adapter._create_message.side_effect = create
+    typing = asyncio.create_task(adapter.send_typing(_SPACE, metadata=_thread_metadata_for_event(event)))
+    await asyncio.wait_for(entered.wait(), 5)
+    typing.cancel()
+    await asyncio.gather(typing, return_exceptions=True)
+    completion = asyncio.create_task(adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS))
+    # Queue the release after completion gets its first scheduling step.
+    asyncio.get_running_loop().call_soon(release.set)
+    await asyncio.wait_for(completion, 5)
+    for inflight in list(adapter._typing_card_inflight.values()):
+        await asyncio.wait_for(inflight.wait(), 5)
+    assert [call.args for call in adapter._patch_message.await_args_list] == [("late-card", {"text": "·"})]
+    assert not adapter._typing_messages
+
+
+@pytest.mark.asyncio
+async def test_native_authority_restore_preserves_private_runner_ownership(adapter, monkeypatch, tmp_path):
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_results import execution_result
+    from gateway.platforms.base import _thread_metadata_for_event
+    from persistence_assembly import close_stores_under
+    from tests.gateway.test_queued_followup_processing_hooks import _install_fake_agent, _TwoTurnAgent
+
+    _TwoTurnAgent.calls = []
+    _install_fake_agent(monkeypatch, tmp_path, _TwoTurnAgent)
+    monkeypatch.setenv("GOOGLE_CHAT_ALLOW_ALL_USERS", "true")
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    adapter.gateway_runner, runner.adapters = runner, {adapter.platform: adapter}
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="typing-ownership")
+    runner._wire_adapter_handlers(adapter)
+    restored = []
+    async def turn(event, *_args, **_kwargs):
+        restored.append(event)
+        result = await runner._run_agent(
+            message=event.text, context_prompt="", history=[], source=event.source,
+            session_id="native-turn", event_message_id=event.message_id)
+        # Exercise the runner's additional start, as a status/refresh would.
+        await adapter.send_typing(_SPACE, metadata=runner._event_thread_metadata(event, event.source))
+        execution_result.get()['result'] = result
+        return result['final_response']
+    monkeypatch.setattr(runner, '_handle_message_with_agent_in_turn', turn)
+    from gateway.session_ingress import admit_message
+    async def admit(event):
+        return await admit_message(authority, event)
+    adapter.set_message_handler(admit)
+    created = []
+    async def create(_chat, _body):
+        name = f"card-{len(created)}"
+        created.append(name)
+        return SimpleNamespace(success=True, message_id=name)
+    adapter._create_message.side_effect = create
+    event = MessageEvent(text="native person", source=_source(), message_id="native-person")
+    try:
+        await adapter._process_message_in_task(event, runner._session_key_for_source(event.source))
+        assert len(restored) == 1
+        assert restored[0] is not event
+        assert restored[0]._hermes_turn_id == event._hermes_turn_id
+        assert len(created) == 1
+        assert not adapter._typing_messages
+        assert "_hermes_turn_id" not in event.metadata
+        assert "_hermes_turn_id" not in restored[0].metadata
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_queued_typing_start_closes_both_turns(adapter, monkeypatch, tmp_path):
+    import asyncio
+    from tests.gateway.test_queued_followup_processing_hooks import _make_runner, _install_fake_agent, _TwoTurnAgent
+    _TwoTurnAgent.calls = []
+    _install_fake_agent(monkeypatch, tmp_path, _TwoTurnAgent)
+    runner = _make_runner(adapter)
+    entered, release = asyncio.Event(), asyncio.Event()
+    count = 0
+    async def create(_chat, _body):
+        nonlocal count
+        count += 1
+        name = f"card-{count}"
+        if count == 2:
+            entered.set()
+            await release.wait()
+        return SimpleNamespace(success=True, message_id=name)
+    adapter._create_message.side_effect = create
+    first = MessageEvent(text="first", source=_source(), message_id="first")
+    key = runner._session_key_for_source(first.source)
+    adapter._pending_messages[key] = MessageEvent(text="queued", source=_source(), internal=True)
+    async def handler(event):
+        result = await runner._run_agent(message=event.text, context_prompt="", history=[],
+            source=event.source, session_id="cancel-queue", session_key=key, event_message_id=event.message_id)
+        return result["final_response"]
+    adapter.set_message_handler(handler)
+    task = asyncio.create_task(adapter._process_message_in_task(first, key))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        adapter._expected_cancelled_tasks.add(task)
+        task.cancel()
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        for inflight in list(adapter._typing_card_inflight.values()):
+            await asyncio.wait_for(inflight.wait(), 5)
+        assert not adapter._typing_messages
+        assert not adapter._orphan_typing_messages
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

@@ -1196,7 +1196,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             last_result: Optional[SendResult] = None
             # CWD 17 Nov 2026: a scheduled job posts its own message and never takes over the
             # "thinking" card of a person's turn in the same space (16 Nov: a weekly report landed in a staff thread).
-            typing_msg_name = None if _is_cron_send(metadata) else self._typing_messages.pop(typing_key, None)
+            typing_msg_name = None if _is_cron_send(metadata) else self._typing_messages.get(typing_key)
             if typing_msg_name == _TYPING_CONSUMED_SENTINEL:
                 typing_msg_name = None
             patched_typing = False
@@ -1488,6 +1488,14 @@ class GoogleChatAdapter(BasePlatformAdapter):
             chat_id, event.source.thread_id,
             self._typing_turn_id(turn_metadata, getattr(event, "message_id", None)),
         )
+        inflight = self._typing_card_inflight.get(typing_key)
+        if inflight is not None:
+            async def finish_after_create():
+                await inflight.wait()
+                await self.on_processing_complete(event, outcome)
+            # The create is shielded too: cleanup must outlive a cancelled waiter.
+            await asyncio.shield(asyncio.create_task(finish_after_create()))
+            return
         try:
             current = self._typing_messages.pop(typing_key, None)
             if current and current != _TYPING_CONSUMED_SENTINEL:

@@ -873,6 +873,9 @@ class SessionAuthority:
     def _admitted(self, ref, event, row):
         if event is not None:
             event._gateway_accepted = True
+            if row['status'] == 'queued' and str(getattr(event.source.platform, 'value', event.source.platform)) == 'google_chat':
+                from gateway.session_ingress import _registry
+                _registry(self, 'google_chat_turn_events').setdefault(row['admission_id'], event)
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
                 committed()  # a queued slash command's ack follows its commit (``_queue_command_turn``)
             mark_producer_admission(self, event, row)
@@ -1137,6 +1140,7 @@ class SessionAuthority:
         self.cancel_obligations.discard(admission_id)
         self.native_waiters.discard(admission_id)
         drop_producer_turn(self, admission_id)
+        getattr(self, 'google_chat_turn_events', {}).pop(admission_id, None)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is not None and not waiter.done():
             waiter.set_result(None)

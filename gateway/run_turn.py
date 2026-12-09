@@ -171,7 +171,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         from gateway.platforms.helpers import event_turn_scope
-        with event_turn_scope(event):
+        with event_turn_scope(event, new_root=True):
             return await self._handle_message_with_agent_in_turn(event, source, _quick_key, run_generation)
 
     async def _handle_message_with_agent_in_turn(self, event, source, _quick_key, run_generation):
@@ -784,12 +784,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         if event is None:
             event = MessageEvent(text=message, source=source, message_id=turn_kwargs.get("event_message_id"))
         with self._profile_scope_for_source(source), event_turn_scope(event):
-            result = await self._run_agent_inner(message, context_prompt, history, source, session_id, **turn_kwargs)
-            if source.platform == Platform("google_chat") and isinstance(result, dict):
-                queued = result.pop("_google_chat_queued_events", None)
-                if queued:
-                    event._google_chat_queued_events = queued
-            return result
+            return await self._run_agent_inner(message, context_prompt, history, source, session_id, **turn_kwargs)
 
     def _run_agent_display_settings(self, source: SessionSource) -> GatewayRunner._RunAgentDisplay:
         """Resolve per-platform display, progress, status and streaming-surface settings for a turn."""
@@ -1728,6 +1723,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from gateway.platforms.helpers import ensure_event_turn_identity
         next_event = pending_event if pending_event is not None else MessageEvent(text=next_message or "", source=next_source)
         ensure_event_turn_identity(next_event)
+        if next_source.platform == Platform("google_chat"):
+            from gateway.platforms.helpers import register_queued_turn
+            register_queued_turn(next_event)
         next_metadata = self._event_thread_metadata(next_event, next_source)
         _next_adapter = self._delivery_adapter_for(next_source)
         if _next_adapter:
@@ -1768,23 +1766,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
                 )
         except asyncio.CancelledError:
-            if next_source.platform == Platform("google_chat") and _next_adapter:
-                await _next_adapter.on_processing_complete(next_event, _followup_cancel_outcome(_next_adapter))
             await _run_followup_processing_hook(
                 _hook_adapter, pending_event, "on_processing_complete", _followup_cancel_outcome(_hook_adapter))
             raise
         except BaseException:
-            if next_source.platform == Platform("google_chat") and _next_adapter:
-                await _next_adapter.on_processing_complete(next_event, ProcessingOutcome.FAILURE)
             await _run_followup_processing_hook(
                 _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.FAILURE)
             raise
         await _run_followup_processing_hook(
             _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
         merged = _preserve_queued_followup_history_offset(result, followup_result)
-        if next_source.platform == Platform("google_chat"):
-            # Completion belongs to the delivery bracket, after the final answer is sent.
-            merged["_google_chat_queued_events"] = [next_event, *getattr(next_event, "_google_chat_queued_events", ())]
         # The TERMINAL turn of the chain owns the ledger identity for the outer final send, which
         # the adapter brackets against the event that OPENED the chain. Without this the terminal
         # reply is recorded under the first message's id, so a first reply that was refused (flood
