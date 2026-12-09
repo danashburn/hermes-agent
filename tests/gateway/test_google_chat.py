@@ -801,7 +801,7 @@ class TestSend:
 
     @pytest.mark.asyncio
     async def test_with_typing_card_patches_instead_of_creating(self, adapter):
-        adapter._typing_messages["spaces/S"] = "spaces/S/messages/THINK"
+        adapter._typing_messages[("spaces/S", "spaces/S/threads/T")] = "spaces/S/messages/THINK"
         adapter._patch_message = AsyncMock(
             return_value=type("R", (), {"success": True,
                                         "message_id": "spaces/S/messages/THINK",
@@ -819,7 +819,7 @@ class TestSend:
         # base class's _keep_typing loop cannot post a fresh marker that
         # the cleanup pass would later delete and tombstone.
         from plugins.platforms.google_chat.adapter import _TYPING_CONSUMED_SENTINEL
-        assert adapter._typing_messages["spaces/S"] == _TYPING_CONSUMED_SENTINEL
+        assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T")] == _TYPING_CONSUMED_SENTINEL
 
 
     @pytest.mark.asyncio
@@ -910,7 +910,7 @@ class TestTypingLifecycle:
         await asyncio.gather(t1, t2)
 
         assert call_count == 1
-        assert adapter._typing_messages["spaces/S"] == "spaces/S/messages/CARD_1"
+        assert adapter._typing_messages[("spaces/S", None)] == "spaces/S/messages/CARD_1"
 
     @pytest.mark.asyncio
     async def test_send_typing_survives_caller_cancellation(self, adapter):
@@ -949,10 +949,10 @@ class TestTypingLifecycle:
         # Give the background task time to complete + record.
         for _ in range(20):
             await asyncio.sleep(0.05)
-            if "spaces/S" in adapter._typing_messages:
+            if ("spaces/S", None) in adapter._typing_messages:
                 break
         # Slot SHOULD be populated despite the cancellation.
-        assert adapter._typing_messages.get("spaces/S") == "spaces/S/messages/CARD_X"
+        assert adapter._typing_messages.get(("spaces/S", None)) == "spaces/S/messages/CARD_X"
 
     @pytest.mark.asyncio
     async def test_orphan_typing_cards_reaped_on_completion(self, adapter):
@@ -962,11 +962,11 @@ class TestTypingLifecycle:
         orphan to a benign marker so users don't see stuck
         'Hermes is thinking…' messages."""
         from plugins.platforms.google_chat.adapter import _TYPING_CONSUMED_SENTINEL
-        adapter._orphan_typing_messages["spaces/S"] = [
+        adapter._orphan_typing_messages[("spaces/S", None)] = [
             "spaces/S/messages/ORPHAN1",
             "spaces/S/messages/ORPHAN2",
         ]
-        adapter._typing_messages["spaces/S"] = _TYPING_CONSUMED_SENTINEL
+        adapter._typing_messages[("spaces/S", None)] = _TYPING_CONSUMED_SENTINEL
         adapter._patch_message = AsyncMock(
             return_value=type("R", (), {"success": True,
                                         "message_id": "x",
@@ -975,6 +975,7 @@ class TestTypingLifecycle:
         event = MagicMock()
         event.source = MagicMock()
         event.source.chat_id = "spaces/S"
+        event.source.thread_id = None
         await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
         # Both orphans patched (typing_messages cleared too).
         assert adapter._patch_message.await_count == 2
@@ -983,21 +984,21 @@ class TestTypingLifecycle:
         ]
         assert "spaces/S/messages/ORPHAN1" in patched_ids
         assert "spaces/S/messages/ORPHAN2" in patched_ids
-        assert "spaces/S" not in adapter._orphan_typing_messages
+        assert ("spaces/S", None) not in adapter._orphan_typing_messages
 
     @pytest.mark.asyncio
     async def test_stop_typing_is_noop_for_live_card(self, adapter):
         """Anti-tombstone: stop_typing leaves a real msg_id in place so
         send() can patch it. Deleting would create a "Message deleted by
         its author" tombstone."""
-        adapter._typing_messages["spaces/S"] = "spaces/S/messages/THINK"
+        adapter._typing_messages[("spaces/S", None)] = "spaces/S/messages/THINK"
         delete_mock = MagicMock()
         delete_mock.return_value.execute = MagicMock(return_value={})
         adapter._chat_api.spaces.return_value.messages.return_value.delete = delete_mock
 
         await adapter.stop_typing("spaces/S")
         # Slot retained, no API delete fired.
-        assert adapter._typing_messages["spaces/S"] == "spaces/S/messages/THINK"
+        assert adapter._typing_messages[("spaces/S", None)] == "spaces/S/messages/THINK"
         delete_mock.assert_not_called()
 
 
@@ -1005,7 +1006,7 @@ class TestTypingLifecycle:
     async def test_on_processing_complete_patches_stranded_card(self, adapter):
         """CANCELLED path: send() never ran. Patch the typing card with a
         benign final state instead of deleting (no tombstone)."""
-        adapter._typing_messages["spaces/S"] = "spaces/S/messages/THINK"
+        adapter._typing_messages[("spaces/S", None)] = "spaces/S/messages/THINK"
         adapter._patch_message = AsyncMock(
             return_value=type("R", (), {"success": True,
                                         "message_id": "spaces/S/messages/THINK",
@@ -1014,12 +1015,13 @@ class TestTypingLifecycle:
         event = MagicMock()
         event.source = MagicMock()
         event.source.chat_id = "spaces/S"
+        event.source.thread_id = None
         await adapter.on_processing_complete(event, ProcessingOutcome.CANCELLED)
         adapter._patch_message.assert_awaited_once()
         # Patched with a final-state label, not deleted.
         args, _kwargs = adapter._patch_message.call_args
         assert "interrupted" in args[1]["text"].lower()
-        assert "spaces/S" not in adapter._typing_messages
+        assert ("spaces/S", None) not in adapter._typing_messages
 
 
 # ===========================================================================
@@ -1831,3 +1833,214 @@ def test_thread_count_store_skips_a_deleted_or_renamed_profile_home(tmp_path, mo
     assert store.incr("spaces/a", "spaces/a/threads/t") == 0  # never raises
     assert store.incr("spaces/a", "spaces/a/threads/t") == 1
     assert not home.exists()
+
+
+# DAN-1744 minimal v0.23.6 fix: no turn identity in transport metadata.
+@pytest.fixture
+def chat_frames(adapter):
+    from gateway.platforms.base import SendResult
+    frames = {}
+    patches = []
+
+    async def create(chat_id, body):
+        name = f'{chat_id}/messages/C{len(frames) + 1}'
+        frames[name] = dict(body)
+        return SendResult(success=True, message_id=name)
+
+    async def patch_frame(name, body):
+        patches.append((name, dict(body)))
+        frames[name].update(body)
+        return SendResult(success=True, message_id=name)
+
+    adapter._create_message = create
+    adapter._patch_message = patch_frame
+    return frames, patches
+
+
+def _person_turn(thread='spaces/S/threads/T', text='question'):
+    from gateway.session import SessionSource
+    return MessageEvent(text=text, source=SessionSource(
+        platform=_GC, chat_id='spaces/S', chat_type='group', thread_id=thread, user_id='person',
+    ))
+
+
+class TestMinimalThreadTyping:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('outcome,label,alerts', [
+        (ProcessingOutcome.SUCCESS, '·', 0),
+        (ProcessingOutcome.FAILURE, None, 1),
+        (ProcessingOutcome.CANCELLED, 'interrupted', 0),
+    ])
+    async def test_stranded_card_outcomes(self, adapter, chat_frames, monkeypatch, outcome, label, alerts):
+        from plugins.platforms.google_chat import adapter as module
+        alert = MagicMock()
+        monkeypatch.setattr(module, '_owner_alert', alert)
+        await adapter.send_typing('spaces/S', metadata={'thread_id': 'spaces/S/threads/T'})
+        await adapter.on_processing_complete(_person_turn(), outcome)
+        frames, _ = chat_frames
+        text = frames['spaces/S/messages/C1']['text']
+        if label == 'interrupted':
+            assert 'interrupted' in text.lower()
+        else:
+            assert text == (label if label is not None else module._NO_ANSWER_LINE)
+        assert alert.call_count == alerts
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('order', [(1, 2), (2, 1)])
+    @pytest.mark.parametrize('sender', ['text', 'image'])
+    async def test_overlapping_threads_answer_their_own_card(self, adapter, chat_frames, order, sender):
+        for turn in (1, 2):
+            await adapter.send_typing('spaces/S', metadata={'thread_id': f'spaces/S/threads/T{turn}'})
+        for turn in order:
+            metadata = {'thread_id': f'spaces/S/threads/T{turn}'}
+            # Refresh and stop must also address only this thread.
+            await adapter.send_typing('spaces/S', metadata=metadata)
+            await adapter._stop_typing_with_metadata('spaces/S', metadata)
+            if sender == 'text':
+                await adapter.send('spaces/S', f'answer {turn}', metadata=metadata)
+            else:
+                await adapter.send_image('spaces/S', f'https://example.test/{turn}.png', metadata=metadata)
+            await adapter.on_processing_complete(_person_turn(metadata['thread_id']), ProcessingOutcome.SUCCESS)
+        frames, patches = chat_frames
+        assert len(frames) == 2
+        for turn in (1, 2):
+            frame = frames[f'spaces/S/messages/C{turn}']
+            assert frame['thread']['name'] == f'spaces/S/threads/T{turn}'
+            assert frame['text'] == (f'answer {turn}' if sender == 'text' else f'https://example.test/{turn}.png')
+        assert len(patches) == 2
+        assert not adapter._typing_messages
+
+    @pytest.mark.asyncio
+    async def test_failed_slash_still_gets_dot(self, adapter, chat_frames, monkeypatch):
+        from plugins.platforms.google_chat import adapter as module
+        alert = MagicMock()
+        monkeypatch.setattr(module, '_owner_alert', alert)
+        await adapter.send_typing('spaces/S', metadata={'thread_id': 'spaces/S/threads/T'})
+        await adapter.on_processing_complete(_person_turn(text='/help'), ProcessingOutcome.FAILURE)
+        assert chat_frames[0]['spaces/S/messages/C1']['text'] == '·'
+        alert.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('sender', ['text', 'image', 'file', 'card'])
+    @pytest.mark.parametrize('kind', ['final', 'cron', 'interim', 'failed'])
+    async def test_only_successful_person_sends_mark_answered(self, adapter, chat_frames, sender, kind):
+        from gateway.platforms.base import SendResult
+        metadata = {'thread_id': 'spaces/S/threads/T'}
+        if kind == 'cron':
+            metadata['job_id'] = 'daily'
+        if kind == 'interim':
+            metadata['_interim_send'] = True
+        if kind == 'failed':
+            adapter._create_message = AsyncMock(return_value=SendResult(success=False, error='failed'))
+        adapter._send_file = AsyncMock(return_value=SendResult(success=kind != 'failed', message_id='file'))
+        if sender == 'text':
+            await adapter.send('spaces/S', 'answer', metadata=metadata)
+        elif sender == 'image':
+            await adapter.send_image('spaces/S', 'https://example.test/image.png', metadata=metadata)
+        elif sender == 'file':
+            await adapter.send_document('spaces/S', '/unused/answer.pdf', metadata=metadata)
+        else:
+            await adapter.send_card('spaces/S', {'cardId': 'answer'}, metadata=metadata)
+        event = _person_turn()
+        event.internal = True
+        event.metadata = {'notification_origin': 'process_registry_synthetic'}
+        assert adapter.drop_late_watch_notification(event) is (kind == 'final')
+        event.internal = False
+        assert adapter.drop_late_watch_notification(event) is False
+        event.internal = True
+        event.metadata = {'notification_origin': 'cron'}
+        assert adapter.drop_late_watch_notification(event) is False
+
+    @pytest.mark.asyncio
+    async def test_real_person_clears_only_their_thread(self, adapter, chat_frames, monkeypatch):
+        from gateway.platforms.base import BasePlatformAdapter
+        for thread in ('T', 'OTHER'):
+            await adapter.send('spaces/S', 'answer', metadata={'thread_id': f'spaces/S/threads/{thread}'})
+        accepted = []
+
+        async def accept(self, event):
+            accepted.append(event)
+            event._gateway_accepted = True
+
+        monkeypatch.setattr(BasePlatformAdapter, 'handle_message', accept)
+        person = _person_turn()
+        await type(adapter).handle_message(adapter, person)
+        assert accepted == [person]
+        for thread, dropped in [('T', False), ('OTHER', True)]:
+            watch = _person_turn(f'spaces/S/threads/{thread}')
+            watch.internal = True
+            watch.metadata = {'notification_origin': 'process_registry_synthetic'}
+            assert adapter.drop_late_watch_notification(watch) is dropped
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('authority_enabled', [False, True])
+    async def test_1829_answer_then_watch_60ms_later_drops_before_admission(
+        self, adapter, chat_frames, monkeypatch, tmp_path, authority_enabled,
+    ):
+        from tests.gateway.test_background_process_notifications import _build_runner
+        from gateway import session_authorities, session_automation, wake
+        from plugins.platforms.google_chat import adapter as module
+        runner = _build_runner(monkeypatch, tmp_path, 'all')
+        runner.adapters.clear()
+        runner.adapters[_GC] = adapter
+        runner._build_process_event_source = lambda evt: _person_turn().source
+        alert = MagicMock()
+        monkeypatch.setattr(module, '_owner_alert', alert)
+        authority = object() if authority_enabled else None
+        monkeypatch.setattr(session_authorities, 'active_authority', lambda runner: authority)
+        admitted = []
+
+        async def admit(*args):
+            event = args[-2] if authority_enabled else args[-1]
+            # The existing strict automation allow-list remains the contract.
+            assert not set(event.metadata) - session_automation._AUTOMATION_METADATA
+            admitted.append(event)
+            event._gateway_accepted = True
+            await adapter.send('spaces/S', 'second answer', metadata={'thread_id': event.source.thread_id})
+
+        monkeypatch.setattr(session_automation, 'admit_process_notice', admit)
+        monkeypatch.setattr(wake, 'admit_internal_event', admit)
+        await adapter.send_typing('spaces/S', metadata={'thread_id': 'spaces/S/threads/T'})
+        await adapter.send('spaces/S', 'first answer', metadata={'thread_id': 'spaces/S/threads/T'})
+        # Replay the requested 60 ms gap before the watch reaches injection.
+        elapsed = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.060, elapsed.set)
+        await elapsed.wait()
+        assert await runner._inject_watch_notification('watch matched', {'type': 'watch_match'}) is True
+        await adapter.on_processing_complete(_person_turn(), ProcessingOutcome.SUCCESS)
+        assert admitted == []
+        assert [f['text'] for f in chat_frames[0].values()] == ['first answer']
+        alert.assert_not_called()
+        # An unanswered thread is admitted with the existing metadata only.
+        runner._build_process_event_source = lambda evt: _person_turn('spaces/S/threads/U').source
+        assert await runner._inject_watch_notification('watch matched', {'type': 'watch_match'}) is True
+        assert len(admitted) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('order', [(1, 2), (2, 1)])
+    async def test_same_thread_overlap_is_one_slot_with_dot_and_separate_answer(self, adapter, chat_frames, order):
+        metadata = {'thread_id': 'spaces/S/threads/T'}
+        await adapter.send_typing('spaces/S', metadata=metadata)
+        await adapter.send_typing('spaces/S', metadata=metadata)
+        assert len(chat_frames[0]) == 1
+        await adapter.on_processing_complete(_person_turn(text=f'question {order[0]}'), ProcessingOutcome.SUCCESS)
+        await adapter.send('spaces/S', f'answer {order[1]}', metadata=metadata)
+        await adapter.on_processing_complete(_person_turn(), ProcessingOutcome.SUCCESS)
+        assert [f['text'] for f in chat_frames[0].values()] == ['·', f'answer {order[1]}']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('order', [(1, 2), (2, 1)])
+    async def test_native_files_retire_only_their_thread_card(self, adapter, chat_frames, tmp_path, order):
+        path = tmp_path / 'answer.txt'
+        path.write_text('answer')
+        user_api = MagicMock()
+        user_api.media.return_value.upload.return_value.execute.return_value = {'attachmentDataRef': {'resourceName': 'upload'}}
+        user_api.spaces.return_value.messages.return_value.create.return_value.execute.return_value = {'name': 'attachment'}
+        adapter._acquire_user_chat_api = AsyncMock(return_value=(user_api, 'owner'))
+        for turn in (1, 2):
+            await adapter.send_typing('spaces/S', metadata={'thread_id': f'spaces/S/threads/T{turn}'})
+        for turn in order:
+            await adapter.send_document('spaces/S', str(path), metadata={'thread_id': f'spaces/S/threads/T{turn}'})
+            await adapter.on_processing_complete(_person_turn(f'spaces/S/threads/T{turn}'), ProcessingOutcome.SUCCESS)
+        assert [body['text'] for _, body in chat_frames[1]] == [' ', ' ']
+        assert [name for name, _ in chat_frames[1]] == [f'spaces/S/messages/C{turn}' for turn in order]
