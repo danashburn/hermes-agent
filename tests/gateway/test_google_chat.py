@@ -801,7 +801,8 @@ class TestSend:
 
     @pytest.mark.asyncio
     async def test_with_typing_card_patches_instead_of_creating(self, adapter):
-        adapter._typing_messages["spaces/S"] = "spaces/S/messages/THINK"
+        typing_key = ("spaces/S", "spaces/S/threads/T", None)
+        adapter._typing_messages[typing_key] = "spaces/S/messages/THINK"
         adapter._patch_message = AsyncMock(
             return_value=type("R", (), {"success": True,
                                         "message_id": "spaces/S/messages/THINK",
@@ -819,7 +820,7 @@ class TestSend:
         # base class's _keep_typing loop cannot post a fresh marker that
         # the cleanup pass would later delete and tombstone.
         from plugins.platforms.google_chat.adapter import _TYPING_CONSUMED_SENTINEL
-        assert adapter._typing_messages["spaces/S"] == _TYPING_CONSUMED_SENTINEL
+        assert adapter._typing_messages[typing_key] == _TYPING_CONSUMED_SENTINEL
 
 
     @pytest.mark.asyncio
@@ -910,7 +911,7 @@ class TestTypingLifecycle:
         await asyncio.gather(t1, t2)
 
         assert call_count == 1
-        assert adapter._typing_messages["spaces/S"] == "spaces/S/messages/CARD_1"
+        assert adapter._typing_messages[("spaces/S", None, None)] == "spaces/S/messages/CARD_1"
 
     @pytest.mark.asyncio
     async def test_send_typing_survives_caller_cancellation(self, adapter):
@@ -949,10 +950,10 @@ class TestTypingLifecycle:
         # Give the background task time to complete + record.
         for _ in range(20):
             await asyncio.sleep(0.05)
-            if "spaces/S" in adapter._typing_messages:
+            if ("spaces/S", None, None) in adapter._typing_messages:
                 break
         # Slot SHOULD be populated despite the cancellation.
-        assert adapter._typing_messages.get("spaces/S") == "spaces/S/messages/CARD_X"
+        assert adapter._typing_messages.get(("spaces/S", None, None)) == "spaces/S/messages/CARD_X"
 
     @pytest.mark.asyncio
     async def test_orphan_typing_cards_reaped_on_completion(self, adapter):
@@ -962,11 +963,12 @@ class TestTypingLifecycle:
         orphan to a benign marker so users don't see stuck
         'Hermes is thinking…' messages."""
         from plugins.platforms.google_chat.adapter import _TYPING_CONSUMED_SENTINEL
-        adapter._orphan_typing_messages["spaces/S"] = [
+        typing_key = ("spaces/S", None, None)
+        adapter._orphan_typing_messages[typing_key] = [
             "spaces/S/messages/ORPHAN1",
             "spaces/S/messages/ORPHAN2",
         ]
-        adapter._typing_messages["spaces/S"] = _TYPING_CONSUMED_SENTINEL
+        adapter._typing_messages[typing_key] = _TYPING_CONSUMED_SENTINEL
         adapter._patch_message = AsyncMock(
             return_value=type("R", (), {"success": True,
                                         "message_id": "x",
@@ -975,6 +977,9 @@ class TestTypingLifecycle:
         event = MagicMock()
         event.source = MagicMock()
         event.source.chat_id = "spaces/S"
+        event.source.thread_id = None
+        event.message_id = None
+        event.reply_anchor_override = None
         await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
         # Both orphans patched (typing_messages cleared too).
         assert adapter._patch_message.await_count == 2
@@ -983,21 +988,22 @@ class TestTypingLifecycle:
         ]
         assert "spaces/S/messages/ORPHAN1" in patched_ids
         assert "spaces/S/messages/ORPHAN2" in patched_ids
-        assert "spaces/S" not in adapter._orphan_typing_messages
+        assert typing_key not in adapter._orphan_typing_messages
 
     @pytest.mark.asyncio
     async def test_stop_typing_is_noop_for_live_card(self, adapter):
         """Anti-tombstone: stop_typing leaves a real msg_id in place so
         send() can patch it. Deleting would create a "Message deleted by
         its author" tombstone."""
-        adapter._typing_messages["spaces/S"] = "spaces/S/messages/THINK"
+        typing_key = ("spaces/S", None, None)
+        adapter._typing_messages[typing_key] = "spaces/S/messages/THINK"
         delete_mock = MagicMock()
         delete_mock.return_value.execute = MagicMock(return_value={})
         adapter._chat_api.spaces.return_value.messages.return_value.delete = delete_mock
 
         await adapter.stop_typing("spaces/S")
         # Slot retained, no API delete fired.
-        assert adapter._typing_messages["spaces/S"] == "spaces/S/messages/THINK"
+        assert adapter._typing_messages[typing_key] == "spaces/S/messages/THINK"
         delete_mock.assert_not_called()
 
 
@@ -1005,7 +1011,8 @@ class TestTypingLifecycle:
     async def test_on_processing_complete_patches_stranded_card(self, adapter):
         """CANCELLED path: send() never ran. Patch the typing card with a
         benign final state instead of deleting (no tombstone)."""
-        adapter._typing_messages["spaces/S"] = "spaces/S/messages/THINK"
+        typing_key = ("spaces/S", None, None)
+        adapter._typing_messages[typing_key] = "spaces/S/messages/THINK"
         adapter._patch_message = AsyncMock(
             return_value=type("R", (), {"success": True,
                                         "message_id": "spaces/S/messages/THINK",
@@ -1014,13 +1021,158 @@ class TestTypingLifecycle:
         event = MagicMock()
         event.source = MagicMock()
         event.source.chat_id = "spaces/S"
+        event.source.thread_id = None
+        event.message_id = None
+        event.reply_anchor_override = None
         await adapter.on_processing_complete(event, ProcessingOutcome.CANCELLED)
         adapter._patch_message.assert_awaited_once()
         # Patched with a final-state label, not deleted.
         args, _kwargs = adapter._patch_message.call_args
         assert "interrupted" in args[1]["text"].lower()
-        assert "spaces/S" not in adapter._typing_messages
+        assert typing_key not in adapter._typing_messages
 
+
+class TestDan1744Regressions:
+
+    @pytest.mark.asyncio
+    async def test_success_stranded_card_is_dot_without_sorry_or_owner_alert(self, adapter, monkeypatch):
+        from plugins.platforms.google_chat import adapter as google_chat
+
+        event = MagicMock()
+        event.source.chat_id = "spaces/S"
+        event.source.thread_id = "spaces/S/threads/T"
+        event.message_id = "spaces/S/messages/INBOUND"
+        event.reply_anchor_override = None
+        adapter._typing_messages[("spaces/S", "spaces/S/threads/T", "spaces/S/messages/INBOUND")] = (
+            "spaces/S/messages/THINK")
+        adapter._patch_message = AsyncMock(return_value=MagicMock(success=True, message_id="thinking"))
+        alert = MagicMock()
+        monkeypatch.setattr(google_chat, "_owner_alert", alert)
+
+        await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+
+        adapter._patch_message.assert_awaited_once_with("spaces/S/messages/THINK", {"text": "·"})
+        alert.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_failure_stranded_card_keeps_sorry_and_owner_alert(self, adapter, monkeypatch):
+        from plugins.platforms.google_chat import adapter as google_chat
+
+        event = MagicMock()
+        event.source.chat_id = "spaces/S"
+        event.source.thread_id = "spaces/S/threads/T"
+        event.message_id = "spaces/S/messages/INBOUND"
+        event.reply_anchor_override = None
+        adapter._typing_messages[("spaces/S", "spaces/S/threads/T", "spaces/S/messages/INBOUND")] = (
+            "spaces/S/messages/THINK")
+        adapter._patch_message = AsyncMock(return_value=MagicMock(success=True, message_id="thinking"))
+        alert = MagicMock()
+        monkeypatch.setattr(google_chat, "_owner_alert", alert)
+
+        await adapter.on_processing_complete(event, ProcessingOutcome.FAILURE)
+
+        adapter._patch_message.assert_awaited_once()
+        assert adapter._patch_message.await_args.args[1]["text"] == google_chat._NO_ANSWER_LINE
+        alert.assert_called_once_with(event, ProcessingOutcome.FAILURE)
+
+    @pytest.mark.asyncio
+    async def test_overlapping_threads_and_turns_keep_typing_cards_separate(self, adapter):
+        created = []
+
+        async def create(_chat_id, body):
+            name = f"spaces/S/messages/CARD{len(created) + 1}"
+            created.append((name, body))
+            return MagicMock(success=True, message_id=name)
+
+        adapter._create_message = create
+        await adapter.send_typing("spaces/S", metadata={
+            "thread_id": "spaces/S/threads/T1", "_typing_turn_id": "M1"})
+        await adapter.send_typing("spaces/S", metadata={
+            "thread_id": "spaces/S/threads/T2", "_typing_turn_id": "M2"})
+        await adapter.send_typing("spaces/S", metadata={
+            "thread_id": "spaces/S/threads/T1", "_typing_turn_id": "M3"})
+
+        assert len(created) == 3
+        assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T1", "M1")] == created[0][0]
+        assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T2", "M2")] == created[1][0]
+        assert adapter._typing_messages[("spaces/S", "spaces/S/threads/T1", "M3")] == created[2][0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sender", ["image", "attachment", "card"])
+    async def test_successful_media_and_card_answers_mark_thread_answered(self, adapter, tmp_path, sender):
+        adapter._create_message = AsyncMock(return_value=MagicMock(success=True, message_id="sent"))
+        metadata = {"thread_id": "spaces/S/threads/T"}
+        if sender == "image":
+            result = await adapter.send_image("spaces/S", "https://example.test/a.png", metadata=metadata)
+        elif sender == "attachment":
+            adapter._send_file = AsyncMock(return_value=MagicMock(success=True, message_id="file"))
+            file_path = tmp_path / "answer.txt"
+            file_path.write_text("answer")
+            result = await adapter.send_document("spaces/S", str(file_path), metadata=metadata)
+        else:
+            result = await adapter.send_card("spaces/S", {"cardId": "answer"}, metadata=metadata)
+
+        assert result.success
+        event = MagicMock()
+        event.internal = True
+        event.metadata = {"notification_origin": "process_registry_synthetic"}
+        event.source.chat_id = "spaces/S"
+        event.source.thread_id = "spaces/S/threads/T"
+        assert adapter.drop_late_watch_notification(event) is True
+        assert event._gateway_accepted is True
+
+    @pytest.mark.asyncio
+    async def test_successful_text_answer_marks_thread_answered(self, adapter):
+        adapter._create_message = AsyncMock(return_value=MagicMock(success=True, message_id="sent"))
+        await adapter.send("spaces/S", "answer", metadata={"thread_id": "spaces/S/threads/T"})
+
+        event = MagicMock()
+        event.internal = True
+        event.metadata = {"notification_origin": "process_registry_synthetic"}
+        event.source.chat_id = "spaces/S"
+        event.source.thread_id = "spaces/S/threads/T"
+        assert adapter.drop_late_watch_notification(event) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sender", ["text", "image", "attachment", "card"])
+    @pytest.mark.parametrize("metadata", [
+        {"job_id": "cron", "thread_id": "spaces/S/threads/T"},
+        {"thread_id": "spaces/S/threads/T", "_interim_send": True},
+    ])
+    async def test_cron_and_interim_sends_do_not_mark_thread_answered(
+        self, adapter, tmp_path, sender, metadata,
+    ):
+        adapter._create_message = AsyncMock(return_value=MagicMock(success=True, message_id="sent"))
+        if sender == "text":
+            await adapter.send("spaces/S", "status", metadata=metadata)
+        elif sender == "image":
+            await adapter.send_image("spaces/S", "https://example.test/a.png", metadata=metadata)
+        elif sender == "attachment":
+            adapter._send_file = AsyncMock(return_value=MagicMock(success=True, message_id="file"))
+            file_path = tmp_path / "status.txt"
+            file_path.write_text("status")
+            await adapter.send_document("spaces/S", str(file_path), metadata=metadata)
+        else:
+            await adapter.send_card("spaces/S", {"cardId": "status"}, metadata=metadata)
+
+        event = MagicMock()
+        event.internal = True
+        event.metadata = {"notification_origin": "process_registry_synthetic"}
+        event.source.chat_id = "spaces/S"
+        event.source.thread_id = "spaces/S/threads/T"
+        assert adapter.drop_late_watch_notification(event) is False
+
+    @pytest.mark.asyncio
+    async def test_typing_card_creation_is_not_an_answer(self, adapter):
+        adapter._create_message = AsyncMock(return_value=MagicMock(success=True, message_id="thinking"))
+        await adapter.send_typing("spaces/S", metadata={"thread_id": "spaces/S/threads/T"})
+
+        event = MagicMock()
+        event.internal = True
+        event.metadata = {"notification_origin": "process_registry_synthetic"}
+        event.source.chat_id = "spaces/S"
+        event.source.thread_id = "spaces/S/threads/T"
+        assert adapter.drop_late_watch_notification(event) is False
 
 # ===========================================================================
 # edit_message / delete_message — required by gateway tool-progress + streaming

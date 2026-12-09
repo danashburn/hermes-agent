@@ -12,7 +12,7 @@ import contextlib
 import queue
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -274,6 +274,32 @@ async def test_inject_watch_notification_routes_from_session_store_origin(monkey
     assert synth_event.source.thread_id == "42"
     assert synth_event.source.user_id == "123"
     assert synth_event.source.user_name == "Emiliyan"
+
+
+@pytest.mark.asyncio
+async def test_late_watch_notification_uses_adapter_drop_receipt_before_admission(monkeypatch, tmp_path):
+    """An adapter can accept a late watch event without starting a second user-facing turn."""
+    from gateway.session import SessionSource
+
+    runner = _build_runner(monkeypatch, tmp_path, "all")
+    platform = Platform.TELEGRAM
+    drop = MagicMock(return_value=True)
+    adapter = runner.adapters[platform]
+    handler = adapter.handle_message
+    adapter.drop_late_watch_notification = drop
+    source = SessionSource(
+        platform=platform, chat_id="123", chat_type="dm", thread_id="42",
+    )
+    monkeypatch.setattr(runner, "_build_process_event_source", MagicMock(return_value=source))
+    monkeypatch.setattr(runner, "_resolve_injection_adapter", MagicMock(return_value=adapter))
+
+    accepted = await runner._inject_watch_notification(
+        "[SYSTEM: Background process matched]", {"session_id": "proc_watch"},
+    )
+
+    assert accepted is True
+    drop.assert_called_once()
+    handler.assert_not_awaited()
 
 
 @pytest.mark.asyncio
