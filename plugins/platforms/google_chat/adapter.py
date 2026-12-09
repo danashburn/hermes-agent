@@ -1121,6 +1121,15 @@ class GoogleChatAdapter(BasePlatformAdapter):
         while len(self._answered_threads) > _ANSWERED_THREAD_LIMIT:
             self._answered_threads.pop(next(iter(self._answered_threads)))
 
+    def _mark_answered_after_person_send(
+        self, result: SendResult, chat_id: str, thread_id: Optional[str], metadata: Optional[dict[str, Any]],
+    ) -> SendResult:
+        """Record only successful, person-facing sends as an answer to their thread."""
+        if (result.success and not _is_cron_send(metadata)
+                and not (metadata or {}).get("_interim_send")):
+            self._note_answered_thread(self._typing_key(chat_id, thread_id))
+        return result
+
     def drop_late_watch_notification(self, event: MessageEvent) -> bool:
         """Accept and drop a watch notification for a thread that already got an answer."""
         source = event.source
@@ -1207,10 +1216,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             # stop_typing would then delete and tombstone. Cleared in on_processing_complete.
             if patched_typing:
                 self._typing_messages[typing_key] = _TYPING_CONSUMED_SENTINEL
-            if (last_result.success and not _is_cron_send(metadata)
-                    and not (metadata or {}).get("_interim_send")):
-                self._note_answered_thread(typing_key)
-            return last_result
+            return self._mark_answered_after_person_send(last_result, chat_id, thread_id, metadata)
         finally:
             self.resume_typing_for_chat(chat_id)
 
@@ -1222,7 +1228,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         try:
             result = await self._create_message(chat_id, body)
             result.raw_response = result.raw_response or {"cardsV2": body["cardsV2"]}
-            return result
+            return self._mark_answered_after_person_send(result, chat_id, thread_id, metadata)
         except HttpError as exc:
             return SendResult(success=False, error=_exc_text(exc), retryable=_http_status(exc) in _RETRYABLE_HTTP_STATUSES)
         except Exception as exc:  # the traceback repeats the text _exc_text hides
@@ -1506,8 +1512,10 @@ class GoogleChatAdapter(BasePlatformAdapter):
             patched = None if _is_cron_send(metadata) else await self._consume_typing_card_with_text(
                 chat_id, thread_id, text)
             if patched is not None:
-                return patched
-            return await self._create_message(chat_id, _thread_body(text, thread_id))
+                result = patched
+            else:
+                result = await self._create_message(chat_id, _thread_body(text, thread_id))
+            return self._mark_answered_after_person_send(result, chat_id, thread_id, metadata)
         except HttpError as exc:
             return SendResult(success=False, error=_exc_text(exc))
 
@@ -1516,8 +1524,9 @@ class GoogleChatAdapter(BasePlatformAdapter):
         mime_hint: Optional[str], override_filename: Optional[str] = None,
     ) -> SendResult:
         thread_id = self._resolve_thread_id(reply_to, kwargs.get("metadata"), chat_id=chat_id)
-        return await self._send_file(
+        result = await self._send_file(
             chat_id, path, caption, mime_hint=mime_hint, thread_id=thread_id, override_filename=override_filename)
+        return self._mark_answered_after_person_send(result, chat_id, thread_id, kwargs.get("metadata"))
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
                               reply_to: Optional[str] = None, **kwargs: Any) -> SendResult:

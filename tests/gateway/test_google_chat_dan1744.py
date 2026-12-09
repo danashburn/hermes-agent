@@ -34,7 +34,7 @@ def adapter(tmp_path):
     instance._thread_count_store = _ThreadCountStore(tmp_path / "thread-counts.json")
     instance._message_handler = AsyncMock()
     instance._create_message = AsyncMock(side_effect=lambda _chat, _body: SimpleNamespace(
-        success=True, message_id="spaces/S/messages/ANSWER"))
+        success=True, message_id="spaces/S/messages/ANSWER", raw_response=None))
     instance._patch_message = AsyncMock(return_value=SimpleNamespace(
         success=True, message_id="spaces/S/messages/THINK"))
     return instance
@@ -129,6 +129,39 @@ async def test_cron_send_does_not_take_over_a_persons_thinking_card(adapter):
     assert adapter._typing_messages[(_SPACE, _THREAD_ONE)] == card
     assert adapter._patch_message.await_count == 0
     assert adapter._create_message.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_successful_image_send_marks_thread_answered(adapter):
+    result = await adapter.send_image(
+        _SPACE, "https://example.test/image.png", metadata={"thread_id": _THREAD_ONE})
+
+    assert result.success is True
+    assert (_SPACE, _THREAD_ONE) in adapter._answered_threads
+
+
+@pytest.mark.asyncio
+async def test_successful_attachment_send_marks_thread_answered(adapter, monkeypatch, tmp_path):
+    from plugins.platforms.google_chat.adapter import SendResult
+
+    async def successful_file_send(*_args, **_kwargs):
+        return SendResult(success=True, message_id="spaces/S/messages/FILE")
+
+    monkeypatch.setattr(adapter, "_send_file", successful_file_send)
+    result = await adapter.send_document(
+        _SPACE, str(tmp_path / "answer.pdf"), metadata={"thread_id": _THREAD_ONE})
+
+    assert result.success is True
+    assert (_SPACE, _THREAD_ONE) in adapter._answered_threads
+
+
+@pytest.mark.asyncio
+async def test_successful_card_send_marks_thread_answered(adapter):
+    result = await adapter.send_card(
+        _SPACE, {"cardId": "answer", "card": {}}, metadata={"thread_id": _THREAD_ONE})
+
+    assert result.success is True
+    assert (_SPACE, _THREAD_ONE) in adapter._answered_threads
 
 
 @pytest.mark.asyncio
