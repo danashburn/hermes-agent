@@ -35,4 +35,4 @@ The complete changed/base suite total across all 17 importer files is respective
 
 ## Scope and artifacts
 
-No file under `~/work/tickets/DAN-1744` was modified. Scratch artifacts are `READ.md`, `test_review_regressions.py`, `importer-tests.txt`, `importer-tests-broad.txt`, the base checkout, and pytest temp files under this directory.
+No tracked source file under `~/work/tickets/DAN-1744` was modified; its working tree is clean. Scratch artifacts are `READ.md`, `test_review_regressions.py`, `importer-tests.txt`, `importer-tests-broad.txt`, the base checkout, and pytest temp files under this directory.
