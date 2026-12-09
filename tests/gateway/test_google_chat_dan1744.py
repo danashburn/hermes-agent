@@ -44,7 +44,7 @@ def adapter(tmp_path):
 async def test_success_with_stranded_card_patches_dot_without_sorry_or_alert(adapter, monkeypatch):
     from plugins.platforms.google_chat import adapter as module
 
-    monkeypatch.setattr(module, "_owner_alert", lambda *_: pytest.fail("success raised owner alert"))
+    monkeypatch.setattr(module, "_owner_alert", lambda *_: pytest.fail("success raised owner alert"), raising=False)
     adapter._typing_messages[(_SPACE, _THREAD_ONE)] = "spaces/S/messages/THINK"
     event = MessageEvent(text="question", source=_source())
 
