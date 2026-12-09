@@ -1,0 +1,17 @@
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_async_delegation_session_binding.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_background_process_notifications.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_completion_delivery.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_decline_fallback_suppression.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_google_chat.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_google_chat_download_uri_proxy.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_google_chat_oauth_dependencies.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_google_chat_proxy_traceback.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_google_chat_setup_files_authz.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_native_warning_coverage.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_process_completion_tail_snap.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_sender_env_proxy_error_text.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_unviewed_completion_notes.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/gateway/test_watch_notification_reset_pin.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/hermes_cli/test_gateway_tools_notify.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/plugins/platforms/test_interactive_setup_reconfigure_gate.py
+/home/dan/work/tickets/DAN-1744/port0236/tests/tools/test_async_batch_task_failure_notice.py
